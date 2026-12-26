@@ -38,6 +38,17 @@ namespace SwSearch.SolidWorksAddin
         private readonly Func<LiveSearchRequest, CancellationToken, BrokerResponse> _search;
         private readonly BrokerRevisionTracker _revisionTracker = new BrokerRevisionTracker();
         private readonly System.Windows.Forms.Timer _monitorTimer = new System.Windows.Forms.Timer();
+        // Hit attribution (matched property name/value) for the focused Shell
+        // row. ExplorerBrowser rows are real file-system IShellItems and cannot
+        // carry per-query cells, so the taskpane shows them in a compact strip.
+        private readonly System.Windows.Forms.Timer _selectionTimer = new System.Windows.Forms.Timer();
+        private readonly Label _matchLabel;
+        private readonly object _matchGate = new object();
+        private readonly Dictionary<string, SearchHitDto> _matchByPath =
+            new Dictionary<string, SearchHitDto>(StringComparer.OrdinalIgnoreCase);
+        private long _matchVersion;
+        private long _shownMatchVersion = -1;
+        private int _shownFocusedIndex = -2;
         private readonly object _populationGate = new object();
         private readonly object _shutdownGate = new object();
         private readonly List<Action> _shutdownCallbacks = new List<Action>();
@@ -48,6 +59,7 @@ namespace SwSearch.SolidWorksAddin
         internal static Func<WaitHandle[], int, int> ShutdownDispatchWaitForTesting;
 
         private CancellationTokenSource _populationCancellation = new CancellationTokenSource();
+        private bool _populationCancellationOwnedByWorker;
         private Task _populationTask = Task.FromResult(0);
         private LiveSearchRequest _lastAppliedRequest;
         private BrokerStateDto _lastState;
@@ -167,6 +179,18 @@ namespace SwSearch.SolidWorksAddin
             _shellResults.View.Dock = DockStyle.Fill;
             _shellResults.HostReady += ShellResultsReady;
             _shellResults.HostFailure += ShellResultsFailure;
+            _shellResults.View.Resize += ShellResultsViewResized;
+
+            _matchLabel = new Label
+            {
+                Dock = DockStyle.Fill,
+                AutoEllipsis = true,
+                TextAlign = System.Drawing.ContentAlignment.MiddleLeft,
+                Padding = new Padding(7, 0, 5, 0),
+                BackColor = System.Drawing.Color.FromArgb(240, 245, 248),
+                ForeColor = System.Drawing.SystemColors.ControlText,
+                Text = T("match.none")
+            };
 
             _statusLabel = new Label
             {
@@ -183,17 +207,19 @@ namespace SwSearch.SolidWorksAddin
             {
                 Dock = DockStyle.Fill,
                 ColumnCount = 1,
-                RowCount = 3,
+                RowCount = 4,
                 Margin = Padding.Empty,
                 Padding = Padding.Empty
             };
             layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 76));
             layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 22));
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 24));
             layout.Controls.Add(_webHost, 0, 0);
             layout.Controls.Add(_shellResults.View, 0, 1);
-            layout.Controls.Add(_statusLabel, 0, 2);
+            layout.Controls.Add(_matchLabel, 0, 2);
+            layout.Controls.Add(_statusLabel, 0, 3);
 
             Dock = DockStyle.Fill;
             BackColor = System.Drawing.SystemColors.Window;
@@ -201,6 +227,8 @@ namespace SwSearch.SolidWorksAddin
 
             _monitorTimer.Interval = 3000;
             _monitorTimer.Tick += MonitorTimerTick;
+            _selectionTimer.Interval = 400;
+            _selectionTimer.Tick += SelectionTimerTick;
         }
 
         internal void BeginConnect()
@@ -208,6 +236,7 @@ namespace SwSearch.SolidWorksAddin
             SafeOnUi(delegate
             {
                 _monitorTimer.Start();
+                _selectionTimer.Start();
                 BeginNewResultSet();
                 ScheduleSearch(true, false);
             });
@@ -312,10 +341,107 @@ namespace SwSearch.SolidWorksAddin
 
         private void ShellResultsReady(object sender, EventArgs args)
         {
+            ConfigureTaskpaneColumns();
             // The first Broker result may have arrived while ExplorerBrowser was
             // initializing. A new generation safely republishes it from source.
             BeginNewResultSet();
             ScheduleSearch(true, false);
+        }
+
+        private void ShellResultsViewResized(object sender, EventArgs args)
+        {
+            ConfigureTaskpaneColumns();
+        }
+
+        /// <summary>
+        /// Fits the three Shell columns to the (typically narrow) task pane
+        /// instead of leaving the 1220-pixel desktop default, which pushed the
+        /// folder column far outside the visible pane.
+        /// </summary>
+        private void ConfigureTaskpaneColumns()
+        {
+            TaskpaneShellResultsHost host = _shellResults as TaskpaneShellResultsHost;
+            if (host == null || _disposing || !host.IsShellReady) return;
+            int available = host.ClientSize.Width - SystemInformation.VerticalScrollBarWidth - 2;
+            if (available <= 0) return;
+            ShellResultColumnDefinition[] columns = ShellResultColumnContract.Columns;
+            int totalWeight = 0;
+            for (int index = 0; index < columns.Length; index++) totalWeight += columns[index].Weight;
+            int[] widths = new int[columns.Length];
+            int assigned = 0;
+            for (int index = 0; index < columns.Length; index++)
+            {
+                widths[index] = index == columns.Length - 1
+                    ? Math.Max(1, available - assigned)
+                    : Math.Max(1, available * columns[index].Weight / Math.Max(1, totalWeight));
+                assigned += widths[index];
+            }
+            try { host.ConfigureColumns(widths); }
+            catch (Exception exception) { RecordFailure("taskpane-column-layout", exception); }
+        }
+
+        private void ResetMatches(IEnumerable<SearchHitDto> hits)
+        {
+            lock (_matchGate)
+            {
+                _matchByPath.Clear();
+                AddMatchesLocked(hits);
+            }
+            Interlocked.Increment(ref _matchVersion);
+        }
+
+        private void AddMatches(IEnumerable<SearchHitDto> hits)
+        {
+            lock (_matchGate) AddMatchesLocked(hits);
+            Interlocked.Increment(ref _matchVersion);
+        }
+
+        private void AddMatchesLocked(IEnumerable<SearchHitDto> hits)
+        {
+            if (hits == null) return;
+            foreach (SearchHitDto hit in hits)
+            {
+                if (hit == null || String.IsNullOrEmpty(hit.FullPath)) continue;
+                if (!_matchByPath.ContainsKey(hit.FullPath)) _matchByPath[hit.FullPath] = hit;
+            }
+        }
+
+        private void SelectionTimerTick(object sender, EventArgs args)
+        {
+            try { RefreshMatchLabel(); }
+            catch (Exception exception) { RecordFailure("taskpane-match-selection", exception); }
+        }
+
+        private void RefreshMatchLabel()
+        {
+            if (_disposing || IsDisposed || !Visible) return;
+            TaskpaneShellResultsHost host = _shellResults as TaskpaneShellResultsHost;
+            if (host == null) return;
+            int index;
+            if (!host.TryGetFocusedIndex(out index)) index = -1;
+            long version = Interlocked.Read(ref _matchVersion);
+            if (index == _shownFocusedIndex && version == _shownMatchVersion) return;
+            _shownFocusedIndex = index;
+            _shownMatchVersion = version;
+
+            string text = T("match.none");
+            string path;
+            if (index >= 0 && host.TryGetFocusedPath(out path) && !String.IsNullOrEmpty(path))
+            {
+                SearchHitDto hit;
+                bool found;
+                lock (_matchGate) found = _matchByPath.TryGetValue(path, out hit);
+                if (found && hit != null) text = FormatMatch(hit);
+            }
+            if (!String.Equals(_matchLabel.Text, text, StringComparison.Ordinal)) _matchLabel.Text = text;
+        }
+
+        private string FormatMatch(SearchHitDto hit)
+        {
+            string property = String.IsNullOrEmpty(hit.MatchedProperty) ? T("match.fallback") : hit.MatchedProperty;
+            string value = String.IsNullOrEmpty(hit.MatchedValue) ? T("match.dash") : hit.MatchedValue;
+            if (!String.IsNullOrEmpty(hit.OriginConfiguration)) value = value + "  [" + hit.OriginConfiguration + "]";
+            return String.Format(T("match.label"), property, value);
         }
 
         private void WebHostFailure(object sender, TaskpaneWebHostFailureEventArgs args)
@@ -469,7 +595,7 @@ namespace SwSearch.SolidWorksAddin
                 return;
             }
 
-            CancellationTokenSource cancellation = RotatePopulation(false);
+            CancellationTokenSource cancellation = RotatePopulation(false, true);
             long generation = _resultSetGeneration;
             LiveSearchRequest accepted = completion.Request.WithPage(0, InitialPageSize)
                 .WithPagingSnapshot(response.IndexRevision, response.PageFingerprint);
@@ -486,6 +612,7 @@ namespace SwSearch.SolidWorksAddin
             ShellPopulationTicket first = _shellResults.Replace(
                 generation,
                 hits.Select(delegate(SearchHitDto hit) { return hit.FullPath; }));
+            ResetMatches(hits);
             _status = ResultCountStatus();
             PublishState(null);
 
@@ -506,17 +633,18 @@ namespace SwSearch.SolidWorksAddin
         {
             try
             {
-                using (firstTicket) firstTicket.Wait(cancellation.Token);
+                CancellationToken token = cancellation.Token;
+                using (firstTicket) firstTicket.Wait(token);
                 int offset = firstResponse.Hits == null ? 0 : firstResponse.Hits.Count;
                 bool hasMore = firstResponse.HasMore == true ||
                     (firstResponse.TotalCount.HasValue && offset < firstResponse.TotalCount.Value);
                 while (hasMore)
                 {
-                    cancellation.Token.ThrowIfCancellationRequested();
+                    token.ThrowIfCancellationRequested();
                     if (generation != Interlocked.Read(ref _resultSetGeneration)) return;
 
                     LiveSearchRequest pageRequest = accepted.WithPage(offset, PopulationPageSize, false);
-                    BrokerResponse page = _search(pageRequest, cancellation.Token);
+                    BrokerResponse page = _search(pageRequest, token);
                     if (page == null || page.PageReset ||
                         page.IndexRevision != accepted.ExpectedRevision ||
                         !String.Equals(page.PageFingerprint, accepted.PageFingerprint, StringComparison.Ordinal))
@@ -541,9 +669,10 @@ namespace SwSearch.SolidWorksAddin
                         generation,
                         hits.Select(delegate(SearchHitDto hit) { return hit.FullPath; })))
                     {
-                        ticket.Wait(cancellation.Token);
+                        ticket.Wait(token);
                         if (!ticket.Applied) return;
                     }
+                    if (generation == Interlocked.Read(ref _resultSetGeneration)) AddMatches(hits);
                     offset += hits.Count;
                     hasMore = page.HasMore == true ||
                         (page.TotalCount.HasValue && offset < page.TotalCount.Value);
@@ -557,6 +686,10 @@ namespace SwSearch.SolidWorksAddin
             catch (Exception exception)
             {
                 ReportPopulationFailure(generation, exception);
+            }
+            finally
+            {
+                cancellation.Dispose();
             }
         }
 
@@ -620,22 +753,35 @@ namespace SwSearch.SolidWorksAddin
             _loadedCount = 0;
             _totalResultCount = null;
             _hasMoreResults = false;
+            ResetMatches(null);
             DisposeTicketWhenComplete(_shellResults.Replace(_resultSetGeneration, new string[0]));
         }
 
         private CancellationTokenSource RotatePopulation(bool advanceGeneration)
         {
+            return RotatePopulation(advanceGeneration, false);
+        }
+
+        private CancellationTokenSource RotatePopulation(bool advanceGeneration, bool ownedByWorker)
+        {
             CancellationTokenSource previous;
+            bool previousOwnedByWorker;
             CancellationTokenSource current = new CancellationTokenSource();
             lock (_populationGate)
             {
                 previous = _populationCancellation;
+                previousOwnedByWorker = _populationCancellationOwnedByWorker;
                 _populationCancellation = current;
+                _populationCancellationOwnedByWorker = ownedByWorker;
                 if (advanceGeneration) unchecked { ++_resultSetGeneration; }
                 _shellResults.CancelBefore(_resultSetGeneration);
             }
-            previous.Cancel();
-            previous.Dispose();
+            try { previous.Cancel(); }
+            catch (ObjectDisposedException) { }
+            if (!previousOwnedByWorker)
+            {
+                previous.Dispose();
+            }
             return current;
         }
 
@@ -819,6 +965,9 @@ namespace SwSearch.SolidWorksAddin
             {
                 _monitorTimer.Stop();
                 _monitorTimer.Tick -= MonitorTimerTick;
+                _selectionTimer.Stop();
+                _selectionTimer.Tick -= SelectionTimerTick;
+                _shellResults.View.Resize -= ShellResultsViewResized;
                 _webHost.WebReady -= WebHostReady;
                 _webHost.CommandReceived -= WebCommandReceived;
                 _webHost.HostFailure -= WebHostFailure;
@@ -961,6 +1110,8 @@ namespace SwSearch.SolidWorksAddin
                 try { _searchCoordinator.Dispose(); }
                 catch (Exception exception) { RecordFailure("taskpane-shutdown-search", exception); }
                 try { _monitorTimer.Dispose(); }
+                catch (Exception exception) { RecordFailure("taskpane-shutdown-timer", exception); }
+                try { _selectionTimer.Dispose(); }
                 catch (Exception exception) { RecordFailure("taskpane-shutdown-timer", exception); }
 
                 lock (_shutdownGate)

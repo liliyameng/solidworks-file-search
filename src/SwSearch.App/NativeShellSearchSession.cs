@@ -98,7 +98,12 @@ internal sealed class NativeShellSearchSession : IDisposable
                 continue;
             }
             paths.Add(fullPath);
-            matchEntries.Add(new NativeShellMatchEntry(fullPath, hit.MatchedProperty, hit.MatchedValue));
+            matchEntries.Add(new NativeShellMatchEntry(
+                fullPath,
+                hit.MatchedProperty,
+                hit.MatchedValue,
+                hit.Kind,
+                hit.OriginConfiguration));
         }
 
         _expectedRevision = result.IndexRevision ?? result.State?.Revision ?? _expectedRevision;
@@ -160,5 +165,10 @@ internal sealed record NativeShellSearchPage(
         new(generation, offset, Array.Empty<string>(), Array.Empty<NativeShellMatchEntry>(), false, false, true, capability);
 }
 
-/// <summary>Carries match metadata for one file in a native Shell result page.</summary>
-internal sealed record NativeShellMatchEntry(string Path, string? MatchedProperty, string? MatchedValue);
+/// <summary>Carries the hit attribution for one file in a native result page.</summary>
+internal sealed record NativeShellMatchEntry(
+    string Path,
+    string? MatchedProperty,
+    string? MatchedValue,
+    SolidWorksDocumentKind Kind = SolidWorksDocumentKind.Part,
+    string? OriginConfiguration = null);

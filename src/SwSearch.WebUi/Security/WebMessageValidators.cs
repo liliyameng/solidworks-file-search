@@ -5,7 +5,7 @@ namespace SwSearch.WebUi.Security;
 public static class WebMessageValidators
 {
     private static readonly HashSet<string> Views = new(StringComparer.Ordinal)
-        { "main", "maintoolbar", "property", "taskpane" };
+        { "main", "maintoolbar", "preferences", "property", "taskpane" };
     private static readonly HashSet<string> ResultColumns = new(StringComparer.Ordinal)
         {
             "name", "type", "path", "size", "modified", "configuration", "description", "material",

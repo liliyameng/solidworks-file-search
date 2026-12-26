@@ -224,6 +224,19 @@ public sealed partial class SqliteIndexStore
     internal async ValueTask<DiscoveryHintBatchResult> ApplyDeferredDiscoveryChangesAsync(
         CancellationToken cancellationToken = default)
     {
+        // Fast lock-free probe: when idle (no pending deferred mutations), do
+        // not contend for _writeGate or open a BEGIN IMMEDIATE write transaction.
+        await using (var probeConnection = await OpenReadConnectionAsync(cancellationToken).ConfigureAwait(false))
+        await using (var probe = probeConnection.CreateCommand())
+        {
+            probe.CommandText = "SELECT EXISTS(SELECT 1 FROM deferred_discovery_changes LIMIT 1);";
+            var exists = await probe.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+            if (Convert.ToInt64(exists, System.Globalization.CultureInfo.InvariantCulture) == 0)
+            {
+                return new DiscoveryHintBatchResult(false, false);
+            }
+        }
+
         await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {

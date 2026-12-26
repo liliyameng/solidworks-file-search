@@ -98,7 +98,10 @@ public static class PropertyDisplayOrderDefaults
 
 public static class NativeShellColumnRatioDefaults
 {
-    private static readonly double[] DefaultValues = [0.42d, 0.18d, 0.40d];
+    // fileName | kind | matchedProperty | matchedValue | directory. A legacy
+    // three-column (RC73-RC95 ExplorerBrowser) ratio array has a different
+    // length and therefore falls back to these defaults.
+    private static readonly double[] DefaultValues = [0.28d, 0.10d, 0.15d, 0.19d, 0.28d];
 
     public static IReadOnlyList<double> All => DefaultValues;
 
@@ -326,12 +329,10 @@ public sealed class JsonAppSettingsStore : IAppSettingsStore
         };
         var temporary = SettingsPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
         var content = JsonSerializer.SerializeToUtf8Bytes(normalized, JsonOptions);
-        if (string.IsNullOrEmpty(normalized.Language))
-        {
-            // The preferences repository owns the "language" key. Column/layout
-            // saves must never erase it, so splice the persisted value back in.
-            content = PreservePersistedLanguage(content);
-        }
+        // The preferences repository owns the integration intent flags,
+        // schemaVersion >= 4, and the "language" key. Column/layout saves must
+        // never erase them, so splice persisted values back in atomically.
+        content = PreservePreferencesOwnedFields(content, normalized.Language);
         await Task.Yield();
         cancellationToken.ThrowIfCancellationRequested();
         return new PreparedJsonSettingsSave(_saveExecutor, temporary, SettingsPath, content);
@@ -421,7 +422,15 @@ public sealed class JsonAppSettingsStore : IAppSettingsStore
         }
     }
 
-    private byte[] PreservePersistedLanguage(byte[] serialized)
+    private static readonly string[] PreferencesOwnedFieldNames =
+    [
+        "taskpaneEnabled",
+        "folderMenuEnabled",
+        "filePropertiesMenuEnabled",
+        "startupEnabled",
+    ];
+
+    private byte[] PreservePreferencesOwnedFields(byte[] serialized, string? explicitLanguage)
     {
         try
         {
@@ -429,22 +438,55 @@ public sealed class JsonAppSettingsStore : IAppSettingsStore
             {
                 return serialized;
             }
-            string? persisted;
+
+            JsonObject? persisted;
             using (var stream = new FileStream(
                        SettingsPath,
                        FileMode.Open,
                        FileAccess.Read,
                        FileShare.ReadWrite | FileShare.Delete))
             {
-                persisted = (JsonNode.Parse(stream) as JsonObject)?["language"]?.GetValue<string>();
+                persisted = JsonNode.Parse(stream) as JsonObject;
             }
-            if (string.IsNullOrEmpty(persisted) ||
+
+            if (persisted is null ||
                 JsonNode.Parse(serialized) is not JsonObject document)
             {
                 return serialized;
             }
-            document["language"] = persisted;
-            return JsonSerializer.SerializeToUtf8Bytes(document, JsonOptions);
+
+            var modified = false;
+            if (persisted["schemaVersion"] is JsonValue persistedSchema &&
+                persistedSchema.TryGetValue<int>(out var persistedVersion) &&
+                document["schemaVersion"] is JsonValue currentSchema &&
+                currentSchema.TryGetValue<int>(out var currentVersion) &&
+                persistedVersion > currentVersion)
+            {
+                document["schemaVersion"] = persistedVersion;
+                modified = true;
+            }
+
+            foreach (var field in PreferencesOwnedFieldNames)
+            {
+                if (persisted.TryGetPropertyValue(field, out var value) && value is not null)
+                {
+                    document[field] = value.DeepClone();
+                    modified = true;
+                }
+            }
+
+            if (string.IsNullOrEmpty(explicitLanguage) &&
+                persisted["language"] is JsonValue persistedLanguage &&
+                persistedLanguage.TryGetValue<string>(out var languageValue) &&
+                !string.IsNullOrEmpty(languageValue))
+            {
+                document["language"] = languageValue;
+                modified = true;
+            }
+
+            return modified
+                ? JsonSerializer.SerializeToUtf8Bytes(document, JsonOptions)
+                : serialized;
         }
         catch (Exception exception) when (
             exception is IOException or UnauthorizedAccessException or JsonException or ArgumentException)

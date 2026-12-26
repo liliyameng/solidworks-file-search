@@ -1503,19 +1503,19 @@ namespace SwSearch.SolidWorksAddin
                 "fileName",
                 "文件名",
                 new PropertyKey(new Guid("B725F130-47EF-101A-A5F1-02608C9EEBAC"), 10u),
-                180,
+                90,
                 42),
             new ShellResultColumnDefinition(
                 "kind",
                 "文件类型",
                 new PropertyKey(new Guid("B725F130-47EF-101A-A5F1-02608C9EEBAC"), 4u),
-                120,
+                56,
                 18),
             new ShellResultColumnDefinition(
                 "directory",
                 "所在文件夹",
                 new PropertyKey(new Guid("E3E0584C-B788-4A5A-BB20-7F5A44C9ACDD"), 6u),
-                220,
+                100,
                 40),
         };
 

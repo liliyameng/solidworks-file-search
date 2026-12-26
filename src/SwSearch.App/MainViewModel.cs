@@ -315,9 +315,10 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         Interlocked.Increment(ref _searchVersion);
         _searchCancellation?.Cancel();
         _searchCancellation?.Dispose();
+        _searchCancellation = null;
         _countCancellation?.Cancel();
         _countCancellation?.Dispose();
-        _searchCancellation = null;
+        _countCancellation = null;
     }
 
     public void CompleteSearchTextComposition()
@@ -1652,7 +1653,9 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                 return;
             }
             _brokerMonitorPaused = false;
-            _brokerMonitorResumeSignal?.TrySetResult(true);
+            var signal = _brokerMonitorResumeSignal;
+            _brokerMonitorResumeSignal = null;
+            signal?.TrySetResult(true);
         }
     }
 

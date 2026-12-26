@@ -20,17 +20,17 @@ public sealed class Rc71NativeMainWindowLayoutTests
     }
 
     [TestMethod]
-    public void ExplorerBrowser_IsAttachedOnlyAfterLoadedYieldsToIdleLayout()
+    public void NativeResultsList_IsAttachedOnlyAfterLoadedYieldsToIdleLayout()
     {
         var source = File.ReadAllText(Path.Combine(
             FindRepositoryRoot(), "src", "SwSearch.App", "MainWindow.xaml.cs"));
         var constructorStart = source.IndexOf("public MainWindow(MainViewModel viewModel)", StringComparison.Ordinal);
-        var constructorEnd = source.IndexOf("private NativeShellResultsHost CreateNativeShellResultsHost", StringComparison.Ordinal);
+        var constructorEnd = source.IndexOf("private NativeResultsListView CreateNativeResultsList", StringComparison.Ordinal);
         Assert.IsTrue(constructorStart >= 0 && constructorEnd > constructorStart);
         var constructor = source[constructorStart..constructorEnd];
         Assert.IsFalse(
             constructor.Contains("NativeResultsContainer.Child", StringComparison.Ordinal),
-            "ExplorerBrowser must not create its HWND while WPF is constructing the window.");
+            "The native result list must not create its HWND while WPF is constructing the window.");
 
         var loadedStart = source.IndexOf("private async void MainWindow_OnLoaded", StringComparison.Ordinal);
         var loadedEnd = source.IndexOf("private void BridgeOnStateReady", loadedStart, StringComparison.Ordinal);
@@ -50,12 +50,14 @@ public sealed class Rc71NativeMainWindowLayoutTests
             FindRepositoryRoot(), "src", "SwSearch.App", "MainWindow.xaml.cs"));
 
         StringAssert.Contains(source, "Text = \"正在初始化原生文件视图…\"");
-        StringAssert.Contains(source, "previous.BeginShutdown(result =>");
-        StringAssert.Contains(source, "var replacement = CreateNativeShellResultsHost();");
-        StringAssert.Contains(source, "_nativeShellResults = replacement;");
+        StringAssert.Contains(source, "list.HandleCreated += NativeShellResultsOnReady;");
+        StringAssert.Contains(source, "_nativeShellRequestedSnapshotKey = null;");
+        StringAssert.Contains(source, "QueueNativeShellSnapshot(force: true);");
         StringAssert.Contains(source, "_nativeStatusText.Text = \"原生文件视图初始化失败。\"");
         StringAssert.Contains(source, "_nativeShellStatusRetryButton.Visible = true");
         StringAssert.Contains(source, "RetryNativeResultsHost()");
+        // Closing to the tray must take the full power-saving hide path.
+        StringAssert.Contains(source, "HideToTray();\r\n            HiddenToTray?.Invoke();");
     }
 
     private static string FindRepositoryRoot()

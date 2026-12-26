@@ -81,6 +81,10 @@ namespace SwSearch.SolidWorksAddin
         private static readonly Dictionary<string, string> Chinese = new Dictionary<string, string>
         {
             { "status.connecting", "正在连接搜索服务…" },
+            { "match.label", "命中属性名：{0}  ·  命中属性值：{1}" },
+            { "match.fallback", "文件名" },
+            { "match.dash", "—" },
+            { "match.none", "选择一个结果以查看命中属性名与命中属性值" },
             { "status.loadingUi", "正在加载搜索界面…" },
             { "status.fileViewUnavailable", "文件结果视图暂不可用" },
             { "status.reconnectingBg", "正在重新连接后台更新…" },
@@ -116,6 +120,10 @@ namespace SwSearch.SolidWorksAddin
         private static readonly Dictionary<string, string> English = new Dictionary<string, string>
         {
             { "status.connecting", "Connecting to the search service…" },
+            { "match.label", "Matched property: {0}  ·  Matched value: {1}" },
+            { "match.fallback", "File name" },
+            { "match.dash", "—" },
+            { "match.none", "Select a result to see its matched property and value" },
             { "status.loadingUi", "Loading the search interface…" },
             { "status.fileViewUnavailable", "The file results view is unavailable" },
             { "status.reconnectingBg", "Reconnecting background updates…" },
@@ -151,6 +159,10 @@ namespace SwSearch.SolidWorksAddin
         private static readonly Dictionary<string, string> Japanese = new Dictionary<string, string>
         {
             { "status.connecting", "検索サービスに接続中…" },
+            { "match.label", "一致したプロパティ: {0}  ·  一致した値: {1}" },
+            { "match.fallback", "ファイル名" },
+            { "match.dash", "—" },
+            { "match.none", "結果を選択すると一致したプロパティと値を表示します" },
             { "status.loadingUi", "検索画面を読み込み中…" },
             { "status.fileViewUnavailable", "ファイル結果ビューは利用できません" },
             { "status.reconnectingBg", "バックグラウンド更新に再接続中…" },
@@ -186,6 +198,10 @@ namespace SwSearch.SolidWorksAddin
         private static readonly Dictionary<string, string> German = new Dictionary<string, string>
         {
             { "status.connecting", "Verbindung zum Suchdienst wird hergestellt…" },
+            { "match.label", "Treffer-Eigenschaft: {0}  ·  Trefferwert: {1}" },
+            { "match.fallback", "Dateiname" },
+            { "match.dash", "—" },
+            { "match.none", "Ergebnis auswählen, um Treffer-Eigenschaft und -Wert anzuzeigen" },
             { "status.loadingUi", "Suchoberfläche wird geladen…" },
             { "status.fileViewUnavailable", "Die Datei-Ergebnisansicht ist nicht verfügbar" },
             { "status.reconnectingBg", "Hintergrundaktualisierung wird neu verbunden…" },
@@ -221,6 +237,10 @@ namespace SwSearch.SolidWorksAddin
         private static readonly Dictionary<string, string> French = new Dictionary<string, string>
         {
             { "status.connecting", "Connexion au service de recherche…" },
+            { "match.label", "Propriété trouvée : {0}  ·  Valeur trouvée : {1}" },
+            { "match.fallback", "Nom de fichier" },
+            { "match.dash", "—" },
+            { "match.none", "Sélectionnez un résultat pour voir la propriété et la valeur trouvées" },
             { "status.loadingUi", "Chargement de l'interface de recherche…" },
             { "status.fileViewUnavailable", "La vue des résultats de fichiers est indisponible" },
             { "status.reconnectingBg", "Reconnexion des mises à jour en arrière-plan…" },
@@ -256,6 +276,10 @@ namespace SwSearch.SolidWorksAddin
         private static readonly Dictionary<string, string> Spanish = new Dictionary<string, string>
         {
             { "status.connecting", "Conectando con el servicio de búsqueda…" },
+            { "match.label", "Propiedad coincidente: {0}  ·  Valor coincidente: {1}" },
+            { "match.fallback", "Nombre de archivo" },
+            { "match.dash", "—" },
+            { "match.none", "Seleccione un resultado para ver la propiedad y el valor coincidentes" },
             { "status.loadingUi", "Cargando la interfaz de búsqueda…" },
             { "status.fileViewUnavailable", "La vista de resultados de archivos no está disponible" },
             { "status.reconnectingBg", "Reconectando las actualizaciones en segundo plano…" },

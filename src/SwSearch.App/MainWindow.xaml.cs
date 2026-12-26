@@ -20,7 +20,7 @@ public partial class MainWindow : Window
     private CompositionWebViewHost? _webView;
     private readonly DispatcherTimer _webViewIdleTeardownTimer;
     private readonly DesktopWebBridge _bridge;
-    private NativeShellResultsHost _nativeShellResults;
+    private readonly NativeResultsListView _nativeResultsList;
     private readonly Forms.Panel _nativeResultsPanel;
     private readonly Forms.Panel _nativeResultsViewport;
     private readonly NativeStatusPanel _nativeStatusPanel;
@@ -31,23 +31,7 @@ public partial class MainWindow : Window
     private readonly NativeShellResultsColumnHeader _nativeColumnHeader;
     private readonly Forms.Panel _nativeShellFailurePanel;
     private readonly Forms.Label _nativeShellFailureMessage;
-    private readonly Forms.Panel _matchInfoPanel;
-    private readonly Forms.Label _matchPropertyLabel;
-    private readonly Forms.Label _matchValueLabel;
-    private readonly DispatcherTimer? _selectionPollTimer;
     private readonly DispatcherTimer _nativeShellDebounceTimer;
-    private readonly Dictionary<string, (string? MatchedProperty, string? MatchedValue)> _pathMatchMap
-        = new(StringComparer.OrdinalIgnoreCase);
-    private int _pathMatchMapVersion;
-    private int _selectionLastFocusedIndex = -1;
-    private int _selectionLastMapVersion = -1;
-    private (string? MatchedProperty, string? MatchedValue)? _defaultMatchCache;
-    private int _defaultMatchVersion = -1;
-    private string? _lastFocusedPath;
-    private string? _lastMatchPropertyText;
-    private string? _lastMatchValueText;
-    private string? _lastMatchProperty;
-    private string? _lastMatchValue;
     private CancellationTokenSource? _nativeShellPagingCancellation;
     private readonly CancellationTokenSource _nativeShellLifetime = new();
     private long _nativeShellGeneration;
@@ -61,14 +45,12 @@ public partial class MainWindow : Window
     private int _nativeShellPageResetRetryScheduled;
     private int _nativeShellUnavailableRetryScheduled;
     private string? _nativeShellAvailabilityNotice;
-    private Task<NativeShellShutdownResult>? _nativeShellShutdownTask;
     private bool _nativeShellShutdownStarted;
     private Window? _preferencesWindow;
     private CompositionWebViewHost? _preferencesWebView;
     private bool _preferencesWindowClosing;
     private bool _statusRefreshRunning;
     private bool _nativeResultsHostAttached;
-    private bool _nativeShellRetryInProgress;
     private int _loadedInitializationStarted;
     private bool _closed;
     private bool _closeFlushStarted;
@@ -96,17 +78,13 @@ public partial class MainWindow : Window
             TearDownToolbarWebViewForLongHide();
         };
         EnsureToolbarWebView(initialize: false);
-        _nativeShellResults = CreateNativeShellResultsHost();
+        _nativeResultsList = CreateNativeResultsList();
         _nativeResultsPanel = CreateNativeResultsPanel(
             out _nativeColumnHeader,
             out _nativeResultsViewport,
             out _nativeShellFailurePanel,
-            out _nativeShellFailureMessage,
-            out _matchInfoPanel,
-            out _matchPropertyLabel,
-            out _matchValueLabel);
+            out _nativeShellFailureMessage);
         ViewModel.UiLanguageChanged += ViewModelOnUiLanguageChanged;
-        ApplyUiLanguage();
         _nativeColumnApplyTimer = new DispatcherTimer(DispatcherPriority.Background)
         {
             Interval = TimeSpan.FromMilliseconds(40),
@@ -149,6 +127,7 @@ public partial class MainWindow : Window
         _nativeShellStatusRetryButton = _nativeStatusPanel.RetryButton;
         _nativeShellStatusRetryButton.Click += (_, _) => RetryNativeResultsHost();
         NativeStatusContainer.Child = _nativeStatusPanel;
+        ApplyUiLanguage();
         _bridge.StateReady += BridgeOnStateReady;
         _bridge.PreferencesStateReady += BridgeOnPreferencesStateReady;
         _bridge.FileDragArmed += BridgeOnFileDragArmed;
@@ -160,24 +139,57 @@ public partial class MainWindow : Window
             Interval = TimeSpan.FromSeconds(2),
         };
         _statusTimer.Tick += async (_, _) => await RefreshRuntimeStatusAsync();
-        _selectionPollTimer = new DispatcherTimer(DispatcherPriority.Background)
-        {
-            Interval = TimeSpan.FromMilliseconds(500),
-        };
-        _selectionPollTimer.Tick += SelectionPollTimerOnTick;
-        _selectionPollTimer.Start();
         Closing += MainWindow_OnClosing;
         Closed += MainWindow_OnClosed;
         Loaded += MainWindow_OnLoaded;
         StateChanged += MainWindow_OnStateChanged;
     }
 
-    private NativeShellResultsHost CreateNativeShellResultsHost()
+    private NativeResultsListView CreateNativeResultsList()
     {
-        var host = new NativeShellResultsHost();
-        host.Ready += NativeShellResultsOnReady;
-        host.Failure += NativeShellResultsOnFailure;
-        return host;
+        var list = new NativeResultsListView
+        {
+            Dock = Forms.DockStyle.Fill,
+        };
+        list.HandleCreated += NativeShellResultsOnReady;
+        list.ActionRequested += NativeResultsListOnActionRequested;
+        list.ActionFailed += (_, message) => ViewModel.ReportFileActionFailure(message);
+        return list;
+    }
+
+    private void NativeResultsListOnActionRequested(object? sender, NativeResultActionEventArgs e)
+    {
+        if (_closed || e.Rows.Count == 0)
+        {
+            return;
+        }
+
+        var item = new SearchResultItem(e.Rows[0].ToSearchHit());
+        switch (e.Action)
+        {
+            case NativeResultAction.Open:
+                ViewModel.Open(item);
+                break;
+            case NativeResultAction.ViewProperties:
+                ViewModel.ViewProperties(item);
+                break;
+            case NativeResultAction.Reveal:
+                ViewModel.Reveal(item);
+                break;
+            case NativeResultAction.CopyPath when e.Rows.Count == 1:
+                ViewModel.CopyPath(item);
+                break;
+            case NativeResultAction.CopyPath:
+                try
+                {
+                    Clipboard.SetText(string.Join(Environment.NewLine, e.Rows.Select(static row => row.FullPath)));
+                }
+                catch (System.Runtime.InteropServices.ExternalException exception)
+                {
+                    ViewModel.ReportFileActionFailure(exception.Message);
+                }
+                break;
+        }
     }
 
     internal MainViewModel ViewModel => (MainViewModel)DataContext;
@@ -185,19 +197,16 @@ public partial class MainWindow : Window
     internal bool CanApplyBackgroundSettings => !_closed;
 
     /// <summary>
-    /// Creates the desktop result area from Windows Shell controls only.  The
+    /// Creates the desktop result area from native controls only.  The
     /// WebView above this panel is deliberately a small command toolbar; it
-    /// never paints a duplicate HTML result table over the ExplorerBrowser.
+    /// never paints a duplicate HTML result table over the native list.
     /// </summary>
     private Forms.Panel CreateNativeResultsPanel(
         out NativeShellResultsColumnHeader columnHeader,
         out Forms.Panel resultsViewport,
         out Forms.Panel failurePanel,
-        out Forms.Label failureMessage,
-       out Forms.Panel matchInfoPanel,
-        out Forms.Label matchPropertyLabel,
-        out Forms.Label matchValueLabel)
-   {
+        out Forms.Label failureMessage)
+    {
         var panel = new Forms.Panel
         {
             Dock = Forms.DockStyle.Fill,
@@ -206,10 +215,10 @@ public partial class MainWindow : Window
             Padding = Forms.Padding.Empty,
         };
 
-        // The real ExplorerBrowser keeps its Shell-owned header hidden so it
-        // cannot locally reorder only the loaded page. This clickable native
-        // header and the Shell rows below both consume the same three standard
-        // property columns and the same pixel widths.
+        // The virtual list keeps its own header hidden: this clickable header
+        // owns Broker-side sorting (never a local sort of the loaded page),
+        // proportional widths and localization for the same five columns,
+        // including the per-row matched property name and value.
         columnHeader = new NativeShellResultsColumnHeader();
         columnHeader.ColumnInvoked += (_, eventArgs) => ApplyNativeSortCycle(eventArgs.ColumnId);
 
@@ -218,36 +227,11 @@ public partial class MainWindow : Window
             Dock = Forms.DockStyle.Fill,
             BackColor = System.Drawing.SystemColors.Window,
         };
-        var view = _nativeShellResults.View;
-        view.Dock = Forms.DockStyle.Fill;
-        resultsViewport.Controls.Add(view);
+        resultsViewport.Controls.Add(_nativeResultsList);
 
-        matchInfoPanel = new Forms.Panel
-        {
-            Dock = Forms.DockStyle.Top,
-            Height = 32,
-            BackColor = System.Drawing.Color.FromArgb(240, 245, 248),
-        };
-        matchPropertyLabel = new Forms.Label
-        {
-            AutoSize = true,
-            Location = new System.Drawing.Point(10, 7),
-            Text = "命中属性：文件名",
-            ForeColor = System.Drawing.SystemColors.ControlText,
-        };
-        matchValueLabel = new Forms.Label
-        {
-            AutoSize = true,
-            Location = new System.Drawing.Point(10, 7),
-            Text = "命中值：—",
-            ForeColor = System.Drawing.SystemColors.ControlText,
-        };
-        matchInfoPanel.Controls.Add(matchPropertyLabel);
-        matchInfoPanel.Controls.Add(matchValueLabel);
-
-        // A failed ExplorerBrowser initialization must not leave the main
+        // A failed result session must not leave the main
         // window as a silent blank rectangle.  Keep the failure presentation
-        // entirely native, above the Shell child HWND, and let users retry the
+        // entirely native, above the result list, and let users retry the
         // connection without pretending an HTML result table still exists.
         failurePanel = new Forms.Panel
         {
@@ -277,7 +261,6 @@ public partial class MainWindow : Window
         failurePanel.Controls.Add(failureMessage);
         resultsViewport.Controls.Add(failurePanel);
         panel.Controls.Add(resultsViewport);
-        panel.Controls.Add(matchInfoPanel);
         panel.Controls.Add(columnHeader);
         return panel;
     }
@@ -326,7 +309,7 @@ public partial class MainWindow : Window
         }
 
         _lastAppliedNativeColumnWidths = widths;
-        _nativeShellResults.ConfigureColumns(widths);
+        _nativeResultsList.SetColumnWidths(widths);
     }
 
     /// <summary>
@@ -359,7 +342,6 @@ public partial class MainWindow : Window
         void ApplyReady()
         {
             _nativeShellFailurePanel.Visible = false;
-            _matchInfoPanel.Visible = true;
             _nativeShellStatusRetryButton.Visible = false;
             QueueNativeShellSnapshot(force: true);
         }
@@ -374,16 +356,9 @@ public partial class MainWindow : Window
         }
     }
 
-    private void NativeShellResultsOnFailure(object? sender, NativeShellResultsFailureEventArgs e)
-    {
-        ShowNativeShellFailure(
-            "native-shell-results-" + e.Stage,
-            e.Exception ?? new InvalidOperationException("Native Shell result host failed."));
-    }
-
     /// <summary>
     /// A session or population failure is not a background-only diagnostic:
-    /// without a visible native error surface the Explorer area can remain
+    /// without a visible native error surface the result area can remain
     /// blank while the user has no way to request another coherent snapshot.
     /// This path intentionally does not retry automatically; the retry button
     /// is bounded by an explicit user action.
@@ -405,7 +380,6 @@ public partial class MainWindow : Window
             _nativeShellFailurePanel.BringToFront();
             _nativeStatusText.Text = "原生文件视图初始化失败。";
             _nativeShellStatusRetryButton.Visible = true;
-            _matchInfoPanel.Visible = false;
         }
 
         if (Dispatcher.CheckAccess())
@@ -426,69 +400,17 @@ public partial class MainWindow : Window
         }
 
         ViewModel.RetryConnectionCommand.Execute(null);
-        if (_nativeShellResults.IsReady)
-        {
-            _nativeShellFailurePanel.Visible = false;
-            _matchInfoPanel.Visible = true;
-            QueueNativeShellSnapshot(force: true);
-            return;
-        }
-
-        if (_nativeShellRetryInProgress)
-        {
-            return;
-        }
-
-        _nativeShellRetryInProgress = true;
-        _nativeShellFailureMessage.Text = "正在重新初始化原生文件视图…";
-        _nativeShellFailurePanel.Visible = true;
-        _nativeShellFailurePanel.BringToFront();
-        _nativeShellPagingCancellation?.Cancel();
-
-        var previous = _nativeShellResults;
-        previous.Ready -= NativeShellResultsOnReady;
-        previous.Failure -= NativeShellResultsOnFailure;
-        previous.CancelBefore(long.MaxValue);
-        previous.BeginShutdown(result =>
-        {
-            _ = Dispatcher.BeginInvoke(DispatcherPriority.ContextIdle, (Action)(() =>
-            {
-                if (_closed)
-                {
-                    return;
-                }
-
-                if (!result.Succeeded)
-                {
-                    _nativeShellRetryInProgress = false;
-                    _nativeShellFailureMessage.Text =
-                        "原生文件视图未能安全关闭，请再次点击“重试”。";
-                    _nativeShellFailurePanel.Visible = true;
-                    _nativeShellFailurePanel.BringToFront();
-                    return;
-                }
-
-                _nativeResultsViewport.Controls.Remove(previous.View);
-                previous.Dispose();
-
-                var replacement = CreateNativeShellResultsHost();
-                _nativeShellResults = replacement;
-                _lastAppliedNativeColumnWidths = null;
-                ConfigureNativeShellColumns(force: true);
-                var view = replacement.View;
-                view.Dock = Forms.DockStyle.Fill;
-                _nativeResultsViewport.Controls.Add(view);
-                view.SendToBack();
-                _nativeShellFailurePanel.BringToFront();
-                _nativeShellRequestedSnapshotKey = null;
-                _nativeShellRetryInProgress = false;
-            }));
-        });
+        _nativeShellFailurePanel.Visible = false;
+        _nativeShellStatusRetryButton.Visible = false;
+        // The virtual list has no Shell host to recreate: a retry simply
+        // re-requests one coherent snapshot of the current query.
+        _nativeShellRequestedSnapshotKey = null;
+        QueueNativeShellSnapshot(force: true);
     }
 
     private void RetryNativeResultsHost()
     {
-        if (_closed || _nativeShellRetryInProgress)
+        if (_closed)
         {
             return;
         }
@@ -545,7 +467,7 @@ public partial class MainWindow : Window
     /// </summary>
     private void QueueNativeShellSnapshot(bool force = false)
     {
-        if (_closed || _nativeShellShutdownStarted || !_nativeShellResults.IsReady)
+        if (_closed || _nativeShellShutdownStarted || !_nativeResultsList.IsReady)
         {
             return;
         }
@@ -576,7 +498,7 @@ public partial class MainWindow : Window
             Dispatcher.BeginInvoke(DispatcherPriority.Background, (Action)(() =>
             {
                 Interlocked.Exchange(ref _nativeShellRefreshQueued, 0);
-                if (!_closed && !_nativeShellShutdownStarted && _nativeShellResults.IsReady)
+                if (!_closed && !_nativeShellShutdownStarted && _nativeResultsList.IsReady)
                 {
                     StartNativeShellSnapshot(force: true);
                 }
@@ -594,7 +516,7 @@ public partial class MainWindow : Window
     private void NativeShellDebounceTimerOnTick(object? sender, EventArgs e)
     {
         _nativeShellDebounceTimer.Stop();
-        if (_closed || _nativeShellShutdownStarted || !_nativeShellResults.IsReady)
+        if (_closed || _nativeShellShutdownStarted || !_nativeResultsList.IsReady)
         {
             return;
         }
@@ -620,13 +542,7 @@ public partial class MainWindow : Window
         }
         _nativeShellRequestedSnapshotKey = snapshotKey;
         var generation = Interlocked.Increment(ref _nativeShellGeneration);
-        _pathMatchMap.Clear();
-        _pathMatchMapVersion++;
-        _selectionLastFocusedIndex = -1;
-        _selectionLastMapVersion = -1;
-        _lastFocusedPath = null;
-        SetMatchInfoText(null, null);
-        _nativeShellResults.CancelBefore(generation);
+        _nativeResultsList.EmptyText = null;
         _nativeShellPagingCancellation?.Cancel();
         _nativeShellPagingCancellation?.Dispose();
         _nativeShellPagingCancellation = CancellationTokenSource.CreateLinkedTokenSource(_nativeShellLifetime.Token);
@@ -689,11 +605,34 @@ public partial class MainWindow : Window
                 Interlocked.Exchange(ref _nativeShellUnavailableRetryScheduled, 0);
                 SetNativeShellAvailabilityNotice(null);
 
-                using var ticket = replace
-                    ? _nativeShellResults.Replace(generation, page.Paths)
-                    : _nativeShellResults.Append(generation, page.Paths);
-                await ticket.WaitAsync(cancellationToken).ConfigureAwait(false);
-                if (!ticket.Applied || generation != Interlocked.Read(ref _nativeShellGeneration))
+                var rows = new NativeResultRow[page.MatchEntries.Count];
+                for (var index = 0; index < rows.Length; index++)
+                {
+                    rows[index] = NativeResultRow.From(page.MatchEntries[index]);
+                }
+                var replacePage = replace;
+                var hasMore = page.HasMore;
+                var applied = await Dispatcher.InvokeAsync(() =>
+                {
+                    if (_closed || generation != Interlocked.Read(ref _nativeShellGeneration))
+                    {
+                        return false;
+                    }
+
+                    if (replacePage)
+                    {
+                        _nativeResultsList.ReplaceRows(rows);
+                    }
+                    else
+                    {
+                        _nativeResultsList.AppendRows(rows);
+                    }
+                    _nativeResultsList.EmptyText = !hasMore && _nativeResultsList.RowCount == 0
+                        ? AppUiText.Get(ViewModel.UiLanguageEffective, "native.emptyResults")
+                        : null;
+                    return true;
+                }, DispatcherPriority.Background).Task.ConfigureAwait(false);
+                if (!applied || generation != Interlocked.Read(ref _nativeShellGeneration))
                 {
                     return;
                 }
@@ -701,27 +640,7 @@ public partial class MainWindow : Window
                 {
                     firstPageApplied = true;
                     SearchPerformanceDiagnostics.RecordNativeShellPhase(
-                        generation, "native-first-page", populationWatch.Elapsed.TotalMilliseconds, ticket.Added);
-                }
-
-                if (page.MatchEntries.Count != 0)
-                {
-                    _ = Dispatcher.InvokeAsync(() =>
-                    {
-                        if (generation == Interlocked.Read(ref _nativeShellGeneration))
-                        {
-                            foreach (var entry in page.MatchEntries)
-                            {
-                                if (!_pathMatchMap.ContainsKey(entry.Path))
-                                {
-                                    _pathMatchMap[entry.Path] = (entry.MatchedProperty, entry.MatchedValue);
-                                }
-                            }
-                            _pathMatchMapVersion++;
-                            _lastFocusedPath = null;
-                            RefreshSelectionMatchInfo();
-                        }
-                    }, DispatcherPriority.Background);
+                        generation, "native-first-page", populationWatch.Elapsed.TotalMilliseconds, rows.Length);
                 }
 
                 replace = false;
@@ -729,7 +648,7 @@ public partial class MainWindow : Window
                 {
                     Interlocked.Exchange(ref _nativeShellPageResetCount, 0);
                     SearchPerformanceDiagnostics.RecordNativeShellPhase(
-                        generation, "native-complete", populationWatch.Elapsed.TotalMilliseconds, ticket.Added);
+                        generation, "native-complete", populationWatch.Elapsed.TotalMilliseconds, rows.Length);
                     return;
                 }
             }
@@ -827,119 +746,18 @@ public partial class MainWindow : Window
         }
     }
 
-    private void SelectionPollTimerOnTick(object? sender, EventArgs e)
-    {
-        if (_closed || !_nativeShellResults.IsReady)
-        {
-            return;
-        }
-
-        RefreshSelectionMatchInfo();
-    }
-
-    private void RefreshSelectionMatchInfo()
-    {
-        if (_matchInfoPanel is null || _matchPropertyLabel is null || _matchValueLabel is null)
-        {
-            return;
-        }
-
-        // Selection overlay takes priority: when a row is focused, display its
-        // match info.  Otherwise fall back to a representative default from the
-        // current result set so the overlay never stays blank.
-        if (_nativeShellResults.TryGetFocusedIndex(out var focusedIndex))
-        {
-            // Cheap change detection first: one GetFocusedItem call. The full
-            // item resolution below only runs when the focused index or the
-            // result map version actually moved.
-            if (focusedIndex == _selectionLastFocusedIndex
-                && _selectionLastMapVersion == _pathMatchMapVersion
-                && _lastFocusedPath is not null)
-            {
-                return;
-            }
-            _selectionLastFocusedIndex = focusedIndex;
-            _selectionLastMapVersion = _pathMatchMapVersion;
-            if (_nativeShellResults.TryGetFocusedPath(out var focusedPath)
-                && !string.IsNullOrEmpty(focusedPath))
-            {
-                // Remember the resolved focus even when the map lacks it, so
-                // an unmapped focus row does not repeat the full resolution
-                // chain on every poll tick.
-                _lastFocusedPath = focusedPath;
-                if (_pathMatchMap.TryGetValue(focusedPath, out var match))
-                {
-                    SetMatchInfoText(match.MatchedProperty, match.MatchedValue);
-                    return;
-                }
-            }
-        }
-        else
-        {
-            _selectionLastFocusedIndex = -1;
-        }
-
-        // No focused selection — show the representative default, cached per
-        // result map version instead of rescanning the whole map each tick.
-        if (_pathMatchMap.Count == 0)
-        {
-            SetMatchInfoText(null, null);
-            return;
-        }
-        if (_defaultMatchVersion != _pathMatchMapVersion)
-        {
-            _defaultMatchCache = GetDefaultMatchFromMap(_pathMatchMap);
-            _defaultMatchVersion = _pathMatchMapVersion;
-        }
-        var defaultMatch = _defaultMatchCache;
-        if (defaultMatch is null)
-        {
-            SetMatchInfoText(null, null);
-            return;
-        }
-
-        SetMatchInfoText(defaultMatch.Value.MatchedProperty, defaultMatch.Value.MatchedValue);
-    }
-
-    private void SetMatchInfoText(string? matchedProperty, string? matchedValue)
-    {
-        _lastMatchProperty = matchedProperty;
-        _lastMatchValue = matchedValue;
-        var language = ViewModel.UiLanguageEffective;
-        var propertyText = AppUiText.F(
-            language,
-            "native.matchPropertyPrefix",
-            string.IsNullOrEmpty(matchedProperty) ? AppUiText.Get(language, "native.matchFallback") : matchedProperty);
-        var valueText = AppUiText.F(
-            language,
-            "native.matchValuePrefix",
-            string.IsNullOrEmpty(matchedValue) ? AppUiText.Get(language, "native.matchDash") : matchedValue);
-        if (!string.Equals(propertyText, _lastMatchPropertyText, StringComparison.Ordinal))
-        {
-            _matchPropertyLabel.Text = propertyText;
-            _lastMatchPropertyText = propertyText;
-            // The value label position only depends on the property label
-            // width, so it is recomputed exclusively when that text changed.
-            _matchValueLabel.Location = new System.Drawing.Point(
-                _matchPropertyLabel.Right + 20,
-                _matchValueLabel.Location.Y);
-        }
-        if (!string.Equals(valueText, _lastMatchValueText, StringComparison.Ordinal))
-        {
-            _matchValueLabel.Text = valueText;
-            _lastMatchValueText = valueText;
-        }
-    }
-
-    /// <summary>Re-localizes native surfaces (Shell column header, match strip) for the current language.</summary>
+    /// <summary>Re-localizes native surfaces (column header, result rows, status bar, title).</summary>
     private void ApplyUiLanguage()
     {
+        var language = ViewModel.UiLanguageEffective;
         _nativeColumnHeader.ApplyLanguage(ViewModel.UiLanguageEffective);
-        // Drop the deduplicated texts so the strip re-renders in the new
-        // language with whatever match is currently selected.
-        _lastMatchPropertyText = null;
-        _lastMatchValueText = null;
-        SetMatchInfoText(_lastMatchProperty, _lastMatchValue);
+        _nativeResultsList.ApplyLanguage(language);
+        _nativeStatusPanel.ApplyLanguage(language);
+        Title = AppUiText.Get(language, "product.title");
+        if (!string.IsNullOrEmpty(_nativeResultsList.EmptyText))
+        {
+            _nativeResultsList.EmptyText = AppUiText.Get(language, "native.emptyResults");
+        }
     }
 
     private void ViewModelOnUiLanguageChanged()
@@ -949,20 +767,6 @@ public partial class MainWindow : Window
             return;
         }
         _ = Dispatcher.BeginInvoke(DispatcherPriority.Normal, (Action)ApplyUiLanguage);
-    }
-
-    internal static (string? MatchedProperty, string? MatchedValue)? GetDefaultMatchFromMap(
-        Dictionary<string, (string? MatchedProperty, string? MatchedValue)> map)
-    {
-        if (map.Count == 0) return null;
-        // Prefer the first entry that has a matched property name.
-        foreach (var kv in map)
-        {
-            if (!string.IsNullOrEmpty(kv.Value.MatchedProperty))
-                return kv.Value;
-        }
-        // All entries are filename-only hits; return the first.
-        return map.First().Value;
     }
 
     private void RefreshNativeStatus()
@@ -1005,45 +809,16 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// Stops the cross-apartment Shell worker while the owner HWND still
-    /// exists. A timeout is not permission to dispose the ExplorerBrowser:
-    /// the caller keeps the window alive and allows a later Exit retry to
-    /// await the same teardown task instead.
+    /// Stops native result population before the window closes. The virtual
+    /// list owns no cross-apartment Shell worker, so there is no asynchronous
+    /// teardown handshake to await.
     /// </summary>
-    private async Task<bool> ShutdownNativeShellAsync()
+    private Task<bool> ShutdownNativeShellAsync()
     {
-        if (!_nativeShellShutdownStarted)
-        {
-            _nativeShellShutdownStarted = true;
-            _nativeShellPagingCancellation?.Cancel();
-            _nativeShellResults.CancelBefore(long.MaxValue);
-            _nativeShellShutdownTask = _nativeShellResults.ShutdownAsync();
-        }
-
-        try
-        {
-            var result = await _nativeShellShutdownTask!.WaitAsync(TimeSpan.FromSeconds(8));
-            if (!result.Succeeded)
-            {
-                AppStartupDiagnostics.Record("native-shell-shutdown-" + result.Stage,
-                    result.Exception ?? new InvalidOperationException("Native Shell shutdown did not complete."));
-                _nativeStatusText.Text = "原生文件视图尚未关闭；请稍后再次退出。";
-                return false;
-            }
-            return true;
-        }
-        catch (TimeoutException exception)
-        {
-            AppStartupDiagnostics.Record("native-shell-shutdown-timeout", exception);
-            _nativeStatusText.Text = "正在关闭原生文件视图；请稍后再次退出。";
-            return false;
-        }
-        catch (Exception exception)
-        {
-            AppStartupDiagnostics.Record("native-shell-shutdown", exception);
-            _nativeStatusText.Text = "原生文件视图关闭失败；请稍后再次退出。";
-            return false;
-        }
+        _nativeShellShutdownStarted = true;
+        _nativeShellDebounceTimer.Stop();
+        _nativeShellPagingCancellation?.Cancel();
+        return Task.FromResult(true);
     }
 
     internal void ApplyLoadedSettings(AppSettings settings)
@@ -1055,10 +830,7 @@ public partial class MainWindow : Window
         _nativeColumnHeader.SetRatios(settings.NormalizedNativeShellColumnRatios);
         ScheduleNativeShellColumnConfiguration();
         ViewModel.ApplyLoadedSettings(settings);
-        if (_nativeResultsPanel is NativeStatusPanel nativeStatusPanel)
-        {
-            nativeStatusPanel.ApplyLanguage(ViewModel.UiLanguageEffective);
-        }
+        ApplyUiLanguage();
         _bridge.PublishState();
     }
 
@@ -1448,7 +1220,10 @@ public partial class MainWindow : Window
         if (_trayLifetime.OnWindowClosing() == TrayCloseDisposition.Hide)
         {
             e.Cancel = true;
-            SuspendInputAndHide();
+            // Closing to the tray must take the same power-saving path as an
+            // explicit hide: pause Broker monitoring, suspend WebView2, arm
+            // the idle teardown and trim the working set.
+            HideToTray();
             HiddenToTray?.Invoke();
             return;
         }
@@ -1528,7 +1303,6 @@ public partial class MainWindow : Window
         _webView?.ResumeFromHiddenWindow();
         _webView?.ResumeInput();
         _statusTimer.Start();
-        _selectionPollTimer?.Start();
         ViewModel.ResumeBrokerMonitoring();
         ViewModel.WakeBrokerOnce();
         _ = RefreshRuntimeStatusAsync();
@@ -1601,7 +1375,6 @@ public partial class MainWindow : Window
         {
             _webView?.SuspendInput();
             _statusTimer.Stop();
-            _selectionPollTimer?.Stop();
         }
         else if (IsVisible)
         {
@@ -1611,8 +1384,9 @@ public partial class MainWindow : Window
             _webView?.ResumeInput();
             ViewModel.WakeBrokerOnce();
             _statusTimer.Start();
-            _selectionPollTimer?.Start();
             _ = RefreshRuntimeStatusAsync();
+            // A requery committed while minimized skipped list population.
+            QueueNativeShellSnapshot();
         }
     }
 
@@ -1622,7 +1396,6 @@ public partial class MainWindow : Window
         {
             _webView?.SuspendInput();
             _statusTimer.Stop();
-            _selectionPollTimer?.Stop();
         }
         finally
         {
@@ -1646,11 +1419,14 @@ public partial class MainWindow : Window
         _statusTimer.Stop();
         _nativeColumnApplyTimer.Stop();
         _nativeColumnPersistenceTimer.Stop();
-        _selectionPollTimer?.Stop();
+        _webViewIdleTeardownTimer.Stop();
+        _nativeShellDebounceTimer.Stop();
         StateChanged -= MainWindow_OnStateChanged;
+        ViewModel.UiLanguageChanged -= ViewModelOnUiLanguageChanged;
         ViewModel.Results.CollectionChanged -= ViewModelOnResultsCollectionChanged;
         ViewModel.PropertyChanged -= ViewModelOnPropertyChanged;
         _bridge.StateReady -= BridgeOnStateReady;
+        _bridge.PreferencesStateReady -= BridgeOnPreferencesStateReady;
         _bridge.FileDragArmed -= BridgeOnFileDragArmed;
         _bridge.Dispose();
         if (_webView is not null)
@@ -1660,13 +1436,13 @@ public partial class MainWindow : Window
             _webView.RuntimeUnavailable -= WebViewOnRuntimeUnavailable;
             _webView.Dispose();
         }
-        _nativeShellResults.Ready -= NativeShellResultsOnReady;
-        _nativeShellResults.Failure -= NativeShellResultsOnFailure;
+        _nativeResultsList.HandleCreated -= NativeShellResultsOnReady;
+        _nativeResultsList.ActionRequested -= NativeResultsListOnActionRequested;
         _nativeShellPagingCancellation?.Cancel();
         _nativeShellPagingCancellation?.Dispose();
         _nativeShellLifetime.Cancel();
         _nativeShellLifetime.Dispose();
-        _nativeShellResults.Dispose();
+        _nativeResultsList.Dispose();
         ViewModel.Dispose();
     }
 

@@ -398,6 +398,40 @@ public sealed partial class SqliteIndexStore
             catch (InvalidOperationException exception) when (
                 string.Equals(
                     exception.Message,
+                    "SEARCH_SIDECAR_RESET_REQUIRED",
+                    StringComparison.Ordinal))
+            {
+                // The derived sidecar belongs to a different core database
+                // path/instance or older sidecar schema. Prefer removing the
+                // obsolete sidecar file when unlocked; if an active reader
+                // holds it open, fall back to an in-place state/content reset
+                // so projection never loops permanently on recovery-failed.
+                Volatile.Write(ref _searchProjectionHealth, "rebuilding");
+                try
+                {
+                    var deleted = await ResetSearchSidecarBestEffortAsync().ConfigureAwait(false);
+                    if (!deleted)
+                    {
+                        await ResetSearchSidecarIdentityAndContentsAsync(cancellationToken)
+                            .ConfigureAwait(false);
+                    }
+                    await MarkSearchRebuildRequiredAsync(cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    return;
+                }
+                catch
+                {
+                    Volatile.Write(ref _searchProjectionHealth, "recovery-failed");
+                    await Task.Delay(250, cancellationToken).ConfigureAwait(false);
+                    continue;
+                }
+                await Task.Delay(25, cancellationToken).ConfigureAwait(false);
+            }
+            catch (InvalidOperationException exception) when (
+                string.Equals(
+                    exception.Message,
                     "SEARCH_SIDECAR_SEQUENCE_MISMATCH",
                     StringComparison.Ordinal))
             {
@@ -540,6 +574,42 @@ public sealed partial class SqliteIndexStore
                SET applied_sequence=0,ready=0,generation=@generation
              WHERE singleton_id=1;
             """;
+        reset.Parameters.AddWithValue("@generation", Guid.NewGuid().ToString("N"));
+        await reset.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        Interlocked.Exchange(ref _searchProjectionAppliedSequence, 0);
+    }
+
+    private async ValueTask ResetSearchSidecarIdentityAndContentsAsync(CancellationToken cancellationToken)
+    {
+        var coreIdentity = await ReadCoreProjectionIdentityAsync(cancellationToken).ConfigureAwait(false);
+        await using var connection = new SqliteConnection(_searchConnectionString);
+        await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+        await ConfigureSearchConnectionAsync(connection, cancellationToken).ConfigureAwait(false);
+        await using var transaction = (SqliteTransaction)await connection
+            .BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        await using var reset = connection.CreateCommand();
+        reset.Transaction = transaction;
+        reset.CommandText = """
+            DELETE FROM search_fts;
+            DELETE FROM search_property_values;
+            DELETE FROM search_documents;
+            DELETE FROM search_files;
+            INSERT INTO search_state(
+                singleton_id,schema_version,core_path,core_instance_id,
+                applied_sequence,ready,generation)
+            VALUES(1,@schema,@core,@identity,0,0,@generation)
+            ON CONFLICT(singleton_id) DO UPDATE SET
+                schema_version=excluded.schema_version,
+                core_path=excluded.core_path,
+                core_instance_id=excluded.core_instance_id,
+                applied_sequence=0,
+                ready=0,
+                generation=excluded.generation;
+            """;
+        reset.Parameters.AddWithValue("@schema", SearchSidecarSchemaVersion);
+        reset.Parameters.AddWithValue("@core", DatabasePath);
+        reset.Parameters.AddWithValue("@identity", coreIdentity);
         reset.Parameters.AddWithValue("@generation", Guid.NewGuid().ToString("N"));
         await reset.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);

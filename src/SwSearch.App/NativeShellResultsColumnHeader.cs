@@ -5,16 +5,16 @@ using Forms = System.Windows.Forms;
 namespace SwSearch.App;
 
 /// <summary>
-/// A WinForms-native header for the hidden-header ExplorerBrowser below it.
-/// Its order and widths come from the exact same standard Shell property
-/// contract as the real DetailsView rows. Column labels localize at paint
+/// A WinForms-native, clickable header above the desktop virtual result list.
+/// Its order and widths come from <see cref="NativeResultColumnContract"/>,
+/// the same contract the list rows render. Column labels localize at paint
 /// time through <see cref="AppUiText"/> ("nativeColumn." + id); the contract
 /// Label stays the zh-CN fallback.
 /// </summary>
 internal sealed class NativeShellResultsColumnHeader : Forms.Control
 {
     private const int DividerHitWidth = 5;
-    private readonly IReadOnlyList<SwSearch.WebUi.Native.NativeShellColumnDefinition> _columns;
+    private readonly IReadOnlyList<NativeResultColumnDefinition> _columns;
     private readonly int[] _widths;
     private double[] _ratios;
     private int _resizeBoundary = -1;
@@ -29,7 +29,7 @@ internal sealed class NativeShellResultsColumnHeader : Forms.Control
 
     internal NativeShellResultsColumnHeader()
     {
-        _columns = SwSearch.WebUi.Native.NativeShellColumnContract.Columns;
+        _columns = NativeResultColumnContract.Columns;
         _widths = _columns.Select(column => column.MinimumWidth).ToArray();
         _ratios = NativeShellColumnRatioDefaults.Normalize(null).ToArray();
         Dock = Forms.DockStyle.Top;
@@ -81,7 +81,7 @@ internal sealed class NativeShellResultsColumnHeader : Forms.Control
         Invalidate();
     }
 
-    private string ColumnLabel(SwSearch.WebUi.Native.NativeShellColumnDefinition column)
+    private string ColumnLabel(NativeResultColumnDefinition column)
     {
         var key = "nativeColumn." + column.Id;
         var localized = AppUiText.Get(_language ?? UiLanguage.Chinese, key);
@@ -446,7 +446,7 @@ internal static class NativeShellColumnWidthLayout
         if (supplied is null || supplied.Length != count ||
             supplied.Any(static value => !double.IsFinite(value) || value <= 0d))
         {
-            supplied = count == 3
+            supplied = count == NativeShellColumnRatioDefaults.All.Count
                 ? NativeShellColumnRatioDefaults.Normalize(null).ToArray()
                 : Enumerable.Repeat(1d / count, count).ToArray();
         }

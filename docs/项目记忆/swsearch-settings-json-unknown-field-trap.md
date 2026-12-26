@@ -12,4 +12,4 @@ metadata:
 
 **Why:** settings.json 有两个独立写入方（偏好保存 vs 列宽/布局防抖保存）。给设置新增键（如 RC93 的 `language`）只改 Repository 不够：用户改完语言后任何一次列宽调整都会触发 JsonAppSettingsStore 重写文件，把语言键清掉，表现为"语言设置随机丢失"。RC93 用 `AppSettings.Language` 参与往返 + `PreservePersistedLanguage`（自身 Language 为空时把已持久化值拼回）双保险修复。
 
-**How to apply:** 以后给 settings.json 加新键时：(1) 键加进 `AppSettings` record 和 `SettingsDocument`；(2) 若该键归偏好面板所有、App 设置快照不带它，则模仿 `PreservePersistedLanguage` 在 `PrepareSaveAsync` 里回拼；(3) 加一条"经 JsonAppSettingsStore 重存后键仍存活"的回归测试（见 `tests/SwSearch.App.Tests/Rc93LanguageTests.JsonAppSettingsStore_ColumnSave_PreservesPersistedLanguage`）。相关：[[swsearch-build-no-restore-rule]]。
+**How to apply:** 以后给 settings.json 加新键时：(1) 键加进 `AppSettings` record 和 `SettingsDocument`；(2) 若该键归偏好面板所有、App 设置快照不带它，则把键名加进 `JsonAppSettingsStore.PreferencesOwnedFieldNames`（RC96 起由 `PreservePreferencesOwnedFields` 统一回拼 4 个集成开关 + language + 更高的 schemaVersion；RC93–RC95 只回拼 language，4 个开关每次列宽保存都会被抹掉）；(3) 加一条"经 JsonAppSettingsStore 重存后键仍存活"的回归测试（见 `Rc93LanguageTests.JsonAppSettingsStore_ColumnSave_PreservesPersistedLanguage` 与 `..._PreservesIntegrationIntentFlags`）。相关：[[swsearch-build-no-restore-rule]]。

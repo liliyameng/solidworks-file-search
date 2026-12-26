@@ -633,11 +633,23 @@ public sealed partial class SqliteIndexStore
                       ON candidate_file.{{fileIdColumn}}=d.file_id
                    WHERE search_fts MATCH @match
                      AND candidate_file.kind IN ({{context.KindFilter}})
-                     -- Scope eligibility must precede the candidate cap.  If
-                     -- the global FTS corpus is capped first, a common
-                     -- property term can fill the entire window with files
-                     -- outside the requested library/folder and hide valid
-                     -- in-scope matches that occur later in the index.
+                     -- Mode and scope eligibility must precede the candidate
+                     -- cap.  If the global FTS corpus is capped first, high-
+                     -- cardinality property rows can fill the window and hide
+                     -- valid filename hits (or vice versa) or out-of-scope
+                     -- files can hide valid in-scope matches.
+                     AND ((@mode=0 AND d.source_kind=0
+                           AND d.file_name LIKE @contains ESCAPE '\')
+                       OR (@mode=1 AND d.source_kind=1
+                           AND (d.names_text LIKE @contains ESCAPE '\'
+                                OR d.values_text LIKE @contains ESCAPE '\'))
+                       OR (@mode IN (2,3)
+                           AND ((d.source_kind=0
+                                 AND (d.file_name LIKE @contains ESCAPE '\'
+                                      OR d.path_norm LIKE @contains ESCAPE '\'))
+                             OR (d.source_kind=1
+                                 AND (d.names_text LIKE @contains ESCAPE '\'
+                                      OR d.values_text LIKE @contains ESCAPE '\')))))
                      AND instr(upper(replace(candidate_file.path,'/','\')),@excluded_system_segment)=0
                      AND (@scope_kind=0 OR candidate_file.path_norm=@scope_root
                           OR candidate_file.path_norm LIKE @scope_prefix ESCAPE '\')
@@ -890,9 +902,14 @@ public sealed partial class SqliteIndexStore
         command.Parameters.AddWithValue("@term", term);
         command.Parameters.AddWithValue("@prefix", escaped + "%");
         command.Parameters.AddWithValue("@contains", "%" + escaped + "%");
-        command.Parameters.AddWithValue(
-            "@match",
-            '"' + term.Replace("\"", "\"\"", StringComparison.Ordinal) + '"');
+        var quotedMatch = '"' + term.Replace("\"", "\"\"", StringComparison.Ordinal) + '"';
+        var ftsColumnFilter = query.Mode switch
+        {
+            SearchMode.FileName => "{file_name} : ",
+            SearchMode.Property => "{names_text values_text} : ",
+            _ => "{file_name path_norm names_text values_text} : ",
+        };
+        command.Parameters.AddWithValue("@match", ftsColumnFilter + quotedMatch);
         // Keep the FTS candidate budget ahead of the requested page.  A normal
         // first page stays compact; scrolling remains pageable instead of
         // inheriting a fixed 8k result ceiling.

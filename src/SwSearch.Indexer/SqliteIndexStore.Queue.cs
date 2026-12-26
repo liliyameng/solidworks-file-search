@@ -1278,31 +1278,40 @@ public sealed partial class SqliteIndexStore
                 ON CONFLICT(file_id) DO UPDATE SET
                     reason=CASE WHEN index_queue.priority<1 THEN index_queue.reason ELSE 'ActiveSearch' END,
                     priority=min(index_queue.priority,1),
-                    due_utc=@now,
-                    attempt=CASE WHEN index_queue.failure_count>0 OR index_queue.last_error IS NOT NULL
-                                      OR index_queue.fingerprint<>excluded.fingerprint
-                                      OR index_queue.extractor_version<>excluded.extractor_version
+                    due_utc=CASE WHEN index_queue.lease_owner IS NOT NULL AND index_queue.lease_until_utc>@now
+                                 THEN index_queue.due_utc ELSE @now END,
+                    attempt=CASE WHEN (index_queue.lease_owner IS NULL OR index_queue.lease_until_utc<=@now)
+                                      AND (index_queue.failure_count>0 OR index_queue.last_error IS NOT NULL
+                                           OR index_queue.fingerprint<>excluded.fingerprint
+                                           OR index_queue.extractor_version<>excluded.extractor_version)
                                  THEN 0 ELSE index_queue.attempt END,
-                    failure_count=CASE WHEN index_queue.failure_count>0 OR index_queue.last_error IS NOT NULL
-                                            OR index_queue.fingerprint<>excluded.fingerprint
-                                            OR index_queue.extractor_version<>excluded.extractor_version
+                    failure_count=CASE WHEN (index_queue.lease_owner IS NULL OR index_queue.lease_until_utc<=@now)
+                                            AND (index_queue.failure_count>0 OR index_queue.last_error IS NOT NULL
+                                                 OR index_queue.fingerprint<>excluded.fingerprint
+                                                 OR index_queue.extractor_version<>excluded.extractor_version)
                                        THEN 0 ELSE index_queue.failure_count END,
-                    fingerprint=excluded.fingerprint,
-                    extractor_version=excluded.extractor_version,
-                    lease_until_utc=CASE WHEN index_queue.failure_count>0 OR index_queue.last_error IS NOT NULL
-                                             OR index_queue.fingerprint<>excluded.fingerprint
-                                             OR index_queue.extractor_version<>excluded.extractor_version
-                                        THEN NULL ELSE index_queue.lease_until_utc END,
-                    lease_owner=CASE WHEN index_queue.failure_count>0 OR index_queue.last_error IS NOT NULL
-                                         OR index_queue.fingerprint<>excluded.fingerprint
-                                         OR index_queue.extractor_version<>excluded.extractor_version
-                                    THEN NULL ELSE index_queue.lease_owner END,
-                    last_error=NULL
+                    fingerprint=CASE WHEN index_queue.lease_owner IS NOT NULL AND index_queue.lease_until_utc>@now
+                                     THEN index_queue.fingerprint ELSE excluded.fingerprint END,
+                    extractor_version=CASE WHEN index_queue.lease_owner IS NOT NULL AND index_queue.lease_until_utc>@now
+                                           THEN index_queue.extractor_version ELSE excluded.extractor_version END,
+                    lease_until_utc=CASE WHEN (index_queue.lease_owner IS NULL OR index_queue.lease_until_utc<=@now)
+                                              AND (index_queue.failure_count>0 OR index_queue.last_error IS NOT NULL
+                                                   OR index_queue.fingerprint<>excluded.fingerprint
+                                                   OR index_queue.extractor_version<>excluded.extractor_version)
+                                         THEN NULL ELSE index_queue.lease_until_utc END,
+                    lease_owner=CASE WHEN (index_queue.lease_owner IS NULL OR index_queue.lease_until_utc<=@now)
+                                          AND (index_queue.failure_count>0 OR index_queue.last_error IS NOT NULL
+                                               OR index_queue.fingerprint<>excluded.fingerprint
+                                               OR index_queue.extractor_version<>excluded.extractor_version)
+                                     THEN NULL ELSE index_queue.lease_owner END,
+                    last_error=CASE WHEN index_queue.lease_owner IS NOT NULL AND index_queue.lease_until_utc>@now
+                                    THEN index_queue.last_error ELSE NULL END
                  WHERE index_queue.priority>1
-                    OR index_queue.failure_count>0
-                    OR index_queue.last_error IS NOT NULL
-                    OR index_queue.fingerprint<>excluded.fingerprint
-                    OR index_queue.extractor_version<>excluded.extractor_version;
+                    OR ((index_queue.lease_owner IS NULL OR index_queue.lease_until_utc<=@now)
+                        AND (index_queue.failure_count>0
+                             OR index_queue.last_error IS NOT NULL
+                             OR index_queue.fingerprint<>excluded.fingerprint
+                             OR index_queue.extractor_version<>excluded.extractor_version));
                 """;
             command.Parameters.AddWithValue("@now", DateTimeOffset.UtcNow.UtcTicks);
             command.Parameters.AddWithValue("@extractor", ExtractorVersions.Current);

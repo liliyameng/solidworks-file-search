@@ -23,6 +23,21 @@ public sealed class Rc73NativeColumnContractTests
     }
 
     [TestMethod]
+    public void DesktopResultList_ShowsMatchedPropertyNameAndValueAsRealColumns()
+    {
+        var columns = NativeResultColumnContract.Columns;
+
+        CollectionAssert.AreEqual(
+            new[] { "fileName", "kind", "matchedProperty", "matchedValue", "directory" },
+            columns.Select(column => column.Id).ToArray());
+        CollectionAssert.AreEqual(
+            new[] { "文件名", "文件类型", "命中属性名", "命中属性值", "所在文件夹" },
+            columns.Select(column => column.Label).ToArray());
+        Assert.IsTrue(columns.All(column => column.MinimumWidth > 0 && column.Weight > 0));
+        Assert.AreEqual(columns.Count, NativeShellColumnRatioDefaults.All.Count);
+    }
+
+    [TestMethod]
     public void NativeShellColumnClick_CyclesAscendingDescendingThenDefault()
     {
         Assert.AreEqual("asc", NativeShellSortCycle.NextDirection(null, false, "fileName"));
@@ -39,19 +54,32 @@ public sealed class Rc73NativeColumnContractTests
             Path.Combine(root, "src", "SwSearch.App", "MainWindow.xaml.cs"));
         var shellHost = File.ReadAllText(
             Path.Combine(root, "src", "SwSearch.SolidWorksAddin", "TaskpaneShellResultsHost.cs"));
+        var list = File.ReadAllText(
+            Path.Combine(root, "src", "SwSearch.App", "NativeResultsListView.cs"));
 
         StringAssert.Contains(mainWindow, "columnHeader.ColumnInvoked");
         StringAssert.Contains(mainWindow, "_bridge.ApplyNativeSort(column, direction)");
         StringAssert.Contains(mainWindow, "ConfigureNativeShellColumns()");
+        StringAssert.Contains(mainWindow, "_nativeResultsList.SetColumnWidths(widths)");
         Assert.IsFalse(mainWindow.Contains("AddNativeSortButton", StringComparison.Ordinal));
         Assert.IsFalse(mainWindow.Contains("_nativeClearSortButton", StringComparison.Ordinal));
         Assert.IsFalse(mainWindow.Contains("new Forms.ToolStripLabel(\"排序：\")", StringComparison.Ordinal));
         Assert.IsFalse(mainWindow.Contains("取消排序", StringComparison.Ordinal));
+        // The retired single-row strip and its 500 ms focus poll are gone:
+        // every row now carries its own matched property name and value.
+        Assert.IsFalse(mainWindow.Contains("_matchInfoPanel", StringComparison.Ordinal));
+        Assert.IsFalse(mainWindow.Contains("_selectionPollTimer", StringComparison.Ordinal));
 
-        // The Shell header is hidden only because its built-in click would
-        // re-sort the currently materialized page. The custom header is
-        // truthful because these exact three columns are installed into the
-        // real DefView through IColumnManager.
+        // The desktop list keeps its own header hidden so ordering always
+        // comes from the complete Broker query, and keeps genuine Shell
+        // icons, context menu and drag data.
+        StringAssert.Contains(list, "HeaderStyle = Forms.ColumnHeaderStyle.None");
+        StringAssert.Contains(list, "VirtualMode = true");
+        StringAssert.Contains(list, "typeof(ShellItemInterop.IContextMenu).GUID");
+        StringAssert.Contains(list, "typeof(ComDataObject).GUID");
+        StringAssert.Contains(list, "ShgfiUseFileAttributes");
+
+        // The SOLIDWORKS task pane keeps the hardened ExplorerBrowser host.
         StringAssert.Contains(shellHost, "FwfNoColumnHeader");
         StringAssert.Contains(shellHost, "manager.SetColumns(keys, (uint)keys.Length)");
         StringAssert.Contains(shellHost, "manager.SetColumnInfo(ref key, ref info)");

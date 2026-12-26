@@ -299,6 +299,10 @@ public sealed class IndexingRuntime : ISearchService, IAsyncDisposable
     private long _lastIdleSelfTrimUtcTicks;
     private readonly SystemLoadMonitor _systemLoad = new();
     private static readonly TimeSpan IdleSelfTrimInterval = TimeSpan.FromMinutes(30);
+    private static readonly TimeSpan AdaptiveIdleDelayFloor = TimeSpan.FromMilliseconds(200);
+    private readonly object _wakeupGate = new();
+    private TaskCompletionSource<bool> _discoveryWakeup = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private TaskCompletionSource<bool> _metadataWakeup = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly Dictionary<string, DiscoveredFile> _deferredDiscoveryHints =
         new(StringComparer.OrdinalIgnoreCase);
     private bool _fullDiscoverySnapshotInProgress;
@@ -334,9 +338,17 @@ public sealed class IndexingRuntime : ISearchService, IAsyncDisposable
             TimeSpan.FromSeconds(_options.WorkerCircuitCooldownSeconds));
         _searchPromotions = new SearchCandidatePromotionQueue(
             capacity: 64,
-            (query, cancellationToken) => _store.EnqueueSearchCandidatesAsync(
-                query,
-                cancellationToken: cancellationToken),
+            async (query, cancellationToken) =>
+            {
+                var promoted = await _store.EnqueueSearchCandidatesAsync(
+                    query,
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
+                if (promoted > 0)
+                {
+                    SignalMetadataWorkAvailable();
+                }
+                return promoted;
+            },
             (exception, cancellationToken) => _log.WriteAsync(
                 "WARN",
                 "SEARCH_PROMOTION_FAILED",
@@ -402,7 +414,15 @@ public sealed class IndexingRuntime : ISearchService, IAsyncDisposable
         Volatile.Read(ref _powerSuspended) != 0 ||
         Volatile.Read(ref _networkConstrained) != 0;
 
-    public void SetManualPause(bool paused) => Volatile.Write(ref _manualPause, paused ? 1 : 0);
+    public void SetManualPause(bool paused)
+    {
+        Volatile.Write(ref _manualPause, paused ? 1 : 0);
+        if (!paused)
+        {
+            SignalDiscoveryWakeup();
+            SignalMetadataWorkAvailable();
+        }
+    }
 
     public void NotifyInteractiveActivity() => _governor.NotifyInteractiveActivity();
 
@@ -936,126 +956,6 @@ public sealed class IndexingRuntime : ISearchService, IAsyncDisposable
         return normalDeadline < catchUpDeadline ? normalDeadline : catchUpDeadline;
     }
 
-    private async Task RunLegacyBackgroundAsync(CancellationToken cancellationToken)
-    {
-        await InitializeAsync(cancellationToken).ConfigureAwait(false);
-        await PrepareBackgroundAsync(cancellationToken).ConfigureAwait(false);
-        var incremental = _discovery as IIncrementalFileDiscoveryProvider;
-        var refreshInterval = incremental is not null
-            ? incremental.RecommendedReconciliationInterval
-            : _options.DiscoveryRefreshInterval;
-        var watchTask = incremental is null
-            ? null
-            : RunDiscoveryHintsAsync(incremental, cancellationToken);
-        var status = await _store.GetStatusAsync(cancellationToken).ConfigureAwait(false);
-        var nextDiscovery = InitialDiscoveryDeadline(
-            status,
-            refreshInterval,
-            DateTimeOffset.UtcNow,
-            FreshReadyStartupCatchUpGracePeriodForTesting ?? FreshReadyStartupCatchUpGracePeriod);
-        try
-        {
-            while (!cancellationToken.IsCancellationRequested)
-            {
-                try
-                {
-                    if (BackgroundWorkPaused)
-                    {
-                        await Task.Delay(_options.IdleDelay, cancellationToken).ConfigureAwait(false);
-                        continue;
-                    }
-
-                    var requestedTicks = Interlocked.Read(ref _hintReconciliationDueUtcTicks);
-                    if (requestedTicks != 0 && requestedTicks <= DateTimeOffset.UtcNow.UtcTicks)
-                    {
-                        Interlocked.Exchange(ref _hintReconciliationDueUtcTicks, 0);
-                        nextDiscovery = DateTimeOffset.MinValue;
-                    }
-
-                    var utcNow = DateTimeOffset.UtcNow;
-                    // System-busy avoidance for the ROUTINE refresh pass: the
-                    // discovery scan is the product's heaviest read burst (an
-                    // MFT/directory sweep has no byte-rate governor). While the
-                    // machine is visibly busy (level >= 2), postpone the
-                    // scheduled pass by one dynamic step; pending queue work
-                    // still runs this iteration. Hint-driven catch-ups and the
-                    // startup catch-up keep their semantics.
-                    if (utcNow >= nextDiscovery &&
-                        nextDiscovery != DateTimeOffset.MinValue &&
-                        _systemLoad.CurrentLevel >= 2)
-                    {
-                        nextDiscovery = utcNow.Add(
-                            SystemLoadMonitor.LevelDelays[_systemLoad.CurrentLevel]);
-                    }
-
-                    if (utcNow >= nextDiscovery)
-                    {
-                        await RefreshAndProcessAsync(_options.MetadataBatchSize, cancellationToken).ConfigureAwait(false);
-                        nextDiscovery = DateTimeOffset.UtcNow.Add(refreshInterval);
-                    }
-                    else
-                    {
-                        await ProcessPendingMetadataAsync(_options.MetadataBatchSize, cancellationToken).ConfigureAwait(false);
-                    }
-                }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                {
-                    return;
-                }
-                catch (Exception exception)
-                {
-                    SetCapability(new RuntimeCapability(
-                        CapabilityState.Degraded,
-                        "INDEX_BACKGROUND_FAILED",
-                        "后台索引暂时失败；现有缓存仍可查询。",
-                        new Dictionary<string, string> { ["exception"] = exception.GetType().Name }));
-                    await _log.WriteAsync(
-                        "ERROR",
-                        "INDEX_BACKGROUND_FAILED",
-                        exception.GetType().Name,
-                        cancellationToken).ConfigureAwait(false);
-                }
-
-                // Resident-but-lean cadence: the Broker must keep listening
-                // (watcher/USN hints, new queue rows), so it never exits —
-                // instead, once the queue is fully drained and no full
-                // discovery pass is running, the poll interval adapts to the
-                // sampled system load (1-60 s) and the working set is
-                // periodically returned. Any new work is simply noticed
-                // within the stretched window; with pending work the loop
-                // keeps its responsive base cadence.
-                var loopDelay = _options.IdleDelay;
-                var idleProgress = Volatile.Read(ref _progressCache);
-                if (idleProgress is { PendingCount: 0 } && !_fullDiscoverySnapshotInProgress)
-                {
-                    loopDelay = SystemLoadMonitor.LevelDelays[_systemLoad.Sample()];
-                    var nowTicks = DateTimeOffset.UtcNow.UtcTicks;
-                    if (nowTicks - Volatile.Read(ref _lastIdleSelfTrimUtcTicks) >= IdleSelfTrimInterval.Ticks)
-                    {
-                        Volatile.Write(ref _lastIdleSelfTrimUtcTicks, nowTicks);
-                        TryTrimWorkingSet();
-                    }
-                }
-
-                await Task.Delay(loopDelay, cancellationToken).ConfigureAwait(false);
-            }
-        }
-        finally
-        {
-            if (watchTask is not null)
-            {
-                try
-                {
-                    await watchTask.ConfigureAwait(false);
-                }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                {
-                    // Normal shutdown.
-                }
-            }
-        }
-    }
-
     private async Task RunDiscoveryLoopAsync(
         TimeSpan refreshInterval,
         CancellationToken cancellationToken)
@@ -1073,7 +973,9 @@ public sealed class IndexingRuntime : ISearchService, IAsyncDisposable
                 if (BackgroundWorkPaused)
                 {
                     SetDiscoveryService(RuntimeServiceState.Paused, "DISCOVERY_PAUSED");
-                    await Task.Delay(_options.IdleDelay, cancellationToken).ConfigureAwait(false);
+                    await WaitForDiscoveryWakeupOrDelayAsync(
+                        ResolveAdaptiveIdleDelay(sampleLoad: false),
+                        cancellationToken).ConfigureAwait(false);
                     continue;
                 }
 
@@ -1084,10 +986,40 @@ public sealed class IndexingRuntime : ISearchService, IAsyncDisposable
                     nextDiscovery = DateTimeOffset.MinValue;
                 }
 
-                if (DateTimeOffset.UtcNow < nextDiscovery)
+                var utcNow = DateTimeOffset.UtcNow;
+                // System-busy avoidance for the ROUTINE refresh pass: a
+                // discovery sweep has no byte-rate governor. While the machine
+                // is visibly busy (level >= 2), postpone the scheduled pass by
+                // one dynamic step; explicit hint/startup catch-ups keep their
+                // immediate deadline.
+                if (utcNow >= nextDiscovery &&
+                    nextDiscovery != DateTimeOffset.MinValue &&
+                    _systemLoad.CurrentLevel >= 2)
+                {
+                    nextDiscovery = utcNow.Add(
+                        SystemLoadMonitor.LevelDelays[_systemLoad.CurrentLevel]);
+                }
+
+                if (utcNow < nextDiscovery)
                 {
                     SetDiscoveryService(RuntimeServiceState.Idle, "DISCOVERY_IDLE");
-                    await Task.Delay(_options.IdleDelay, cancellationToken).ConfigureAwait(false);
+                    var remaining = nextDiscovery - utcNow;
+                    if (requestedTicks > utcNow.UtcTicks)
+                    {
+                        var hintRemaining = TimeSpan.FromTicks(requestedTicks - utcNow.UtcTicks);
+                        if (hintRemaining < remaining)
+                        {
+                            remaining = hintRemaining;
+                        }
+                    }
+
+                    var idleStep = ResolveAdaptiveIdleDelay(sampleLoad: false);
+                    var delay = remaining < idleStep ? remaining : idleStep;
+                    if (delay > TimeSpan.Zero)
+                    {
+                        await WaitForDiscoveryWakeupOrDelayAsync(delay, cancellationToken)
+                            .ConfigureAwait(false);
+                    }
                     continue;
                 }
 
@@ -1667,6 +1599,7 @@ public sealed class IndexingRuntime : ISearchService, IAsyncDisposable
         _metadataProgressBatchInProgress = true;
         Interlocked.Increment(ref _publishedMetadataProgressEpoch);
         Interlocked.Exchange(ref _progressCacheExpiresUtcTicks, 0);
+        SignalMetadataWorkAvailable();
     }
 
     private async ValueTask ApplyOrDeferDiscoveryHintAsync(
@@ -1775,7 +1708,7 @@ public sealed class IndexingRuntime : ISearchService, IAsyncDisposable
         // Preserve one steady recovery curve for the already-published batch.
         // A deferred mutation becomes a fresh visible work set only after the
         // old queue has drained; then its atomic replay earns one new epoch.
-        if ((await _store.GetMetadataProgressAsync(cancellationToken).ConfigureAwait(false)).PendingCount > 0)
+        if ((await GetCachedMetadataProgressAsync(cancellationToken).ConfigureAwait(false)).PendingCount > 0)
         {
             return;
         }
@@ -1935,6 +1868,7 @@ public sealed class IndexingRuntime : ISearchService, IAsyncDisposable
 
             if (Interlocked.CompareExchange(ref _hintReconciliationDueUtcTicks, requested, existing) == existing)
             {
+                SignalDiscoveryWakeup();
                 return;
             }
         }
@@ -1987,6 +1921,7 @@ public sealed class IndexingRuntime : ISearchService, IAsyncDisposable
             "PropertyViewer",
             MetadataQueuePriority.PropertyViewer,
             cancellationToken: cancellationToken).ConfigureAwait(false);
+        SignalMetadataWorkAvailable();
     }
 
     public ValueTask<DocumentMetadata?> RefreshMetadataAsync(
@@ -2086,7 +2021,7 @@ public sealed class IndexingRuntime : ISearchService, IAsyncDisposable
                 await _log.WriteAsync(
                     "WARN",
                     "INTERACTIVE_FILE_CHANGED",
-                    normalized,
+                    "File changed during interactive metadata refresh.",
                     cancellationToken).ConfigureAwait(false);
                 return StaleRefresh(
                     cached,
@@ -2105,7 +2040,7 @@ public sealed class IndexingRuntime : ISearchService, IAsyncDisposable
                 await _log.WriteAsync(
                     "WARN",
                     "INTERACTIVE_METADATA_CAS_REJECTED",
-                    normalized,
+                    "Interactive metadata commit rejected because file or cache version changed.",
                     cancellationToken).ConfigureAwait(false);
                 return StaleRefresh(
                     await _store.TryGetMetadataAsync(normalized, cancellationToken).ConfigureAwait(false) ?? cached,
@@ -2289,7 +2224,24 @@ public sealed class IndexingRuntime : ISearchService, IAsyncDisposable
         var clock = Stopwatch.StartNew();
         try
         {
-            await Task.Delay(_options.IdleDelay, cancellationToken).ConfigureAwait(false);
+            var loopDelay = _options.IdleDelay;
+            var idleProgress = Volatile.Read(ref _progressCache);
+            if (BackgroundWorkPaused ||
+                (idleProgress is { PendingCount: 0 } && !_fullDiscoverySnapshotInProgress))
+            {
+                loopDelay = ResolveAdaptiveIdleDelay(sampleLoad: true);
+                if (!BackgroundWorkPaused && loopDelay >= TimeSpan.FromSeconds(1))
+                {
+                    var nowTicks = DateTimeOffset.UtcNow.UtcTicks;
+                    if (nowTicks - Volatile.Read(ref _lastIdleSelfTrimUtcTicks) >= IdleSelfTrimInterval.Ticks)
+                    {
+                        Volatile.Write(ref _lastIdleSelfTrimUtcTicks, nowTicks);
+                        TryTrimWorkingSet();
+                    }
+                }
+            }
+
+            await WaitForMetadataWakeupOrDelayAsync(loopDelay, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -2298,6 +2250,74 @@ public sealed class IndexingRuntime : ISearchService, IAsyncDisposable
         }
 
         await MaybeWriteRuntimeMetricsAsync(CancellationToken.None).ConfigureAwait(false);
+    }
+
+    private TimeSpan ResolveAdaptiveIdleDelay(bool sampleLoad)
+    {
+        if (_options.IdleDelay < AdaptiveIdleDelayFloor)
+        {
+            return _options.IdleDelay;
+        }
+
+        var level = sampleLoad ? _systemLoad.Sample() : _systemLoad.CurrentLevel;
+        var adaptive = SystemLoadMonitor.LevelDelays[level];
+        return adaptive > _options.IdleDelay ? adaptive : _options.IdleDelay;
+    }
+
+    private void SignalDiscoveryWakeup()
+    {
+        TaskCompletionSource<bool> previous;
+        lock (_wakeupGate)
+        {
+            previous = _discoveryWakeup;
+            _discoveryWakeup = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+        previous.TrySetResult(true);
+    }
+
+    private void SignalMetadataWorkAvailable()
+    {
+        TaskCompletionSource<bool> previous;
+        lock (_wakeupGate)
+        {
+            previous = _metadataWakeup;
+            _metadataWakeup = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+        previous.TrySetResult(true);
+    }
+
+    private async Task WaitForDiscoveryWakeupOrDelayAsync(TimeSpan delay, CancellationToken cancellationToken)
+    {
+        Task wakeupTask;
+        lock (_wakeupGate)
+        {
+            wakeupTask = _discoveryWakeup.Task;
+        }
+
+        try
+        {
+            await wakeupTask.WaitAsync(delay, cancellationToken).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+        }
+    }
+
+    private async Task WaitForMetadataWakeupOrDelayAsync(TimeSpan delay, CancellationToken cancellationToken)
+    {
+        Task wakeupTask;
+        lock (_wakeupGate)
+        {
+            wakeupTask = _metadataWakeup.Task;
+        }
+
+        try
+        {
+            await wakeupTask.WaitAsync(delay, cancellationToken).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+        }
     }
 
     private async ValueTask MaybeWriteRuntimeMetricsAsync(CancellationToken cancellationToken)

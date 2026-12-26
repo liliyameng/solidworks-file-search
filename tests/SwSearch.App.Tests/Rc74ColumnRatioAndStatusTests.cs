@@ -67,14 +67,18 @@ public sealed class Rc74ColumnRatioAndStatusTests
     [TestMethod]
     public void UserWidths_RoundTripAsNormalizedRatios()
     {
-        var ratios = NativeShellColumnWidthLayout.CalculateRatios([525, 225, 500]);
+        var ratios = NativeShellColumnWidthLayout.CalculateRatios([280, 100, 150, 190, 280]);
 
-        Assert.AreEqual(0.42d, ratios[0], 0.000001d);
-        Assert.AreEqual(0.18d, ratios[1], 0.000001d);
-        Assert.AreEqual(0.40d, ratios[2], 0.000001d);
-        CollectionAssert.AreEqual(
-            new[] { 0.42d, 0.18d, 0.40d },
-            NativeShellColumnRatioDefaults.Normalize(ratios).ToArray());
+        Assert.AreEqual(0.28d, ratios[0], 0.000001d);
+        Assert.AreEqual(0.10d, ratios[1], 0.000001d);
+        Assert.AreEqual(0.15d, ratios[2], 0.000001d);
+        Assert.AreEqual(0.19d, ratios[3], 0.000001d);
+        Assert.AreEqual(0.28d, ratios[4], 0.000001d);
+        var normalized = NativeShellColumnRatioDefaults.Normalize(ratios).ToArray();
+        for (var index = 0; index < ratios.Length; index++)
+        {
+            Assert.AreEqual(ratios[index], normalized[index], 0.000001d);
+        }
     }
 
     [TestMethod]
@@ -106,13 +110,16 @@ public sealed class Rc74ColumnRatioAndStatusTests
     }
 
     [TestMethod]
-    public void InvalidOrLegacyRatios_FallBackToFortyTwoEighteenForty()
+    public void InvalidOrLegacyThreeColumnRatios_FallBackToFiveColumnDefaults()
     {
+        var defaults = new[] { 0.28d, 0.10d, 0.15d, 0.19d, 0.28d };
+        CollectionAssert.AreEqual(defaults, NativeShellColumnRatioDefaults.Normalize(null).ToArray());
         CollectionAssert.AreEqual(
-            new[] { 0.42d, 0.18d, 0.40d },
-            NativeShellColumnRatioDefaults.Normalize(null).ToArray());
+            defaults,
+            NativeShellColumnRatioDefaults.Normalize([double.NaN, 1d, 1d, 1d, 1d]).ToArray());
+        // RC73-RC95 persisted three ExplorerBrowser ratios.
         CollectionAssert.AreEqual(
-            new[] { 0.42d, 0.18d, 0.40d },
-            NativeShellColumnRatioDefaults.Normalize([double.NaN, 1d, 1d]).ToArray());
+            defaults,
+            NativeShellColumnRatioDefaults.Normalize([0.42d, 0.18d, 0.40d]).ToArray());
     }
 }

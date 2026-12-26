@@ -1,5 +1,6 @@
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using SwSearch.Contracts;
+using SwSearch.WebUi;
 
 namespace SwSearch.App.Tests;
 
@@ -67,40 +68,37 @@ public sealed class Rc75NativeShellMatchSelectionTests
     }
 
     [TestMethod]
-    public void GetDefaultMatchFromMap_EmptyMap_ReturnsNull()
+    public void NativeShellMatchEntry_CarriesKindAndConfigurationIntoTheResultRow()
     {
-        var map = new Dictionary<string, (string? MatchedProperty, string? MatchedValue)>();
-        var result = MainWindow.GetDefaultMatchFromMap(map);
-        Assert.IsNull(result);
+        var entry = new NativeShellMatchEntry(
+            @"C:\Design\housing.SLDASM",
+            "材料",
+            "铝合金",
+            SolidWorksDocumentKind.Assembly,
+            "默认");
+
+        var row = NativeResultRow.From(entry);
+
+        Assert.AreEqual("housing.SLDASM", row.FileName);
+        Assert.AreEqual(@"C:\Design", row.DirectoryPath);
+        Assert.AreEqual(SolidWorksDocumentKind.Assembly, row.Kind);
+        Assert.AreEqual("材料", NativeResultsListView.FormatMatchedProperty(UiLanguage.Chinese, row));
+        Assert.AreEqual("铝合金  [默认]", NativeResultsListView.FormatMatchedValue(UiLanguage.Chinese, row));
+        Assert.AreEqual("装配体", NativeResultsListView.FormatKind(UiLanguage.Chinese, row.Kind));
+        var hit = row.ToSearchHit();
+        Assert.AreEqual("材料", hit.MatchedProperty);
+        Assert.AreEqual("铝合金", hit.MatchedValue);
+        Assert.AreEqual("默认", hit.OriginConfiguration);
     }
 
     [TestMethod]
-    public void GetDefaultMatchFromMap_PrefersEntryWithMatchedProperty()
+    public void FileNameOnlyHit_ShowsFileNameAsMatchedPropertyAndDashAsValue()
     {
-        var map = new Dictionary<string, (string? MatchedProperty, string? MatchedValue)>
-        {
-            [@"C:\a.SLDPRT"] = (null, null),
-            [@"C:\b.SLDASM"] = ("材料", "铝合金"),
-            [@"C:\c.SLDPRT"] = ("图号", "BRK-001"),
-        };
-        var result = MainWindow.GetDefaultMatchFromMap(map);
-        Assert.IsNotNull(result);
-        // Should pick the first entry that has a non-null MatchedProperty.
-        Assert.AreEqual("材料", result.Value.MatchedProperty);
-        Assert.AreEqual("铝合金", result.Value.MatchedValue);
-    }
+        var row = NativeResultRow.From(new NativeShellMatchEntry(@"C:\Design\bracket.SLDPRT", null, null));
 
-    [TestMethod]
-    public void GetDefaultMatchFromMap_AllFileNameOnly_ReturnsFirstEntry()
-    {
-        var map = new Dictionary<string, (string? MatchedProperty, string? MatchedValue)>
-        {
-            [@"C:\x.SLDPRT"] = (null, null),
-            [@"C:\y.SLDASM"] = (null, null),
-        };
-        var result = MainWindow.GetDefaultMatchFromMap(map);
-        Assert.IsNotNull(result);
-        Assert.IsNull(result.Value.MatchedProperty);
-        Assert.IsNull(result.Value.MatchedValue);
+        Assert.AreEqual("文件名", NativeResultsListView.FormatMatchedProperty(UiLanguage.Chinese, row));
+        Assert.AreEqual("—", NativeResultsListView.FormatMatchedValue(UiLanguage.Chinese, row));
+        Assert.AreEqual("File name", NativeResultsListView.FormatMatchedProperty("en", row));
+        Assert.AreEqual("零件", NativeResultsListView.FormatKind(UiLanguage.Chinese, row.Kind));
     }
 }

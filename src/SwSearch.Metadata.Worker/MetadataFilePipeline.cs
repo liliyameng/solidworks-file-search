@@ -128,6 +128,19 @@ internal static class MetadataFilePipeline
         $"{evidence.Size}:{evidence.LastWriteTimeUtc.ToUniversalTime().Ticks}:" +
         $"{evidence.FileIdentity}:{extractorVersion}";
 
+    internal static bool FingerprintMatches(
+        string expectedFingerprint,
+        MetadataFileEvidence evidence,
+        int extractorVersion) =>
+        string.Equals(
+            expectedFingerprint,
+            Fingerprint(evidence, extractorVersion),
+            StringComparison.Ordinal) ||
+        string.Equals(
+            expectedFingerprint,
+            $"{evidence.Size}:{evidence.LastWriteTimeUtc.ToUniversalTime().Ticks}::{extractorVersion}",
+            StringComparison.Ordinal);
+
     private static SolidWorksDocumentKind ParseKind(string path) =>
         Path.GetExtension(path).ToUpperInvariant() switch
         {

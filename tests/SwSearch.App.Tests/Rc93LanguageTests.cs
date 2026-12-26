@@ -323,6 +323,12 @@ public sealed class Rc93LanguageTests
             "nativeColumn.fileName",
             "nativeColumn.kind",
             "nativeColumn.directory",
+            "nativeColumn.matchedProperty",
+            "nativeColumn.matchedValue",
+            "native.menu.viewProperties",
+            "native.menu.reveal",
+            "native.menu.copyPath",
+            "native.emptyResults",
             "native.matchPropertyPrefix",
             "native.matchFallback",
             "native.matchValuePrefix",
@@ -341,6 +347,55 @@ public sealed class Rc93LanguageTests
         // The painted header keeps the exact historical zh-CN contract labels.
         Assert.AreEqual("文件类型", AppUiText.Get(UiLanguage.Chinese, "nativeColumn.kind"));
         Assert.AreEqual("所在文件夹", AppUiText.Get(UiLanguage.Chinese, "nativeColumn.directory"));
+        Assert.AreEqual("命中属性名", AppUiText.Get(UiLanguage.Chinese, "nativeColumn.matchedProperty"));
+        Assert.AreEqual("命中属性值", AppUiText.Get(UiLanguage.Chinese, "nativeColumn.matchedValue"));
+    }
+
+    [TestMethod]
+    public void ReadyValidator_AcceptsThePreferencesView()
+    {
+        var router = new WebMessageRouter();
+        var json = JsonSerializer.Serialize(new { type = "ready", payload = new { view = "preferences" } });
+        Assert.IsTrue(router.TryValidate(json, out _, out var error), error);
+    }
+
+    [TestMethod]
+    public async Task JsonAppSettingsStore_ColumnSave_PreservesIntegrationIntentFlags()
+    {
+        var sandbox = CreateSandbox();
+        try
+        {
+            var settings = Path.Combine(sandbox, "settings.json");
+            var repository = CreateRepository(settings, new AvailableIntegrations(), sandbox);
+            await repository.SaveAsync(new UserPreferencesSaveRequest(
+                true,
+                false,
+                false,
+                PropertyCardSourcePreference.Automatic,
+                string.Empty,
+                FilePropertiesMenu: true,
+                Language: "fr"), CancellationToken.None);
+
+            var store = new JsonAppSettingsStore(settings, new DirectExecutor());
+            var snapshot = await store.PrepareSaveAsync(AppSettings.Default, CancellationToken.None);
+            using (snapshot)
+            {
+                await snapshot.CommitAsync(CancellationToken.None);
+            }
+
+            using var json = JsonDocument.Parse(await File.ReadAllTextAsync(settings));
+            var root = json.RootElement;
+            Assert.IsTrue(root.GetProperty("taskpaneEnabled").GetBoolean());
+            Assert.IsFalse(root.GetProperty("folderMenuEnabled").GetBoolean());
+            Assert.IsTrue(root.GetProperty("filePropertiesMenuEnabled").GetBoolean());
+            Assert.IsFalse(root.GetProperty("startupEnabled").GetBoolean());
+            Assert.AreEqual("fr", root.GetProperty("language").GetString());
+            Assert.IsTrue(root.GetProperty("schemaVersion").GetInt32() >= 4);
+        }
+        finally
+        {
+            Directory.Delete(sandbox, true);
+        }
     }
 
     [TestMethod]

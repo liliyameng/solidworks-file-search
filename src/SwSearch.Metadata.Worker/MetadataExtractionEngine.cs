@@ -313,10 +313,10 @@ internal sealed class MetadataRequestProcessor
 
             if (!string.IsNullOrEmpty(request.ExpectedFingerprint) &&
                 request.ExtractorVersion > 0 &&
-                !string.Equals(
+                !MetadataFilePipeline.FingerprintMatches(
                     request.ExpectedFingerprint,
-                    MetadataFilePipeline.Fingerprint(before, request.ExtractorVersion),
-                    StringComparison.Ordinal))
+                    before,
+                    request.ExtractorVersion))
             {
                 return PipelineResult(
                     request,

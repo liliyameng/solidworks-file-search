@@ -224,10 +224,19 @@ public sealed class Rc55CompositionWebViewHostLifecycleTests
             Count(host, "WS_EX_TRANSPARENT"),
             "The fix must not replace capture balancing with a click-through window style.");
 
+        // RC96: close-to-tray now routes through HideToTray (which owns the
+        // single safe hide gate) so it also pauses Broker monitoring,
+        // suspends WebView2 and trims the working set.
         Assert.AreEqual(
-            2,
+            1,
             Count(window, "SuspendInputAndHide();"),
             "Both close-to-tray and explicit hide-to-tray must share the safe hide gate.");
+        StringAssert.Contains(
+            SliceMethod(
+                window,
+                "private async void MainWindow_OnClosing(",
+                "if (_closeFlushCompleted)"),
+            "HideToTray();");
         StringAssert.Contains(window, "StateChanged += MainWindow_OnStateChanged;");
         StringAssert.Contains(window, "if (WindowState == WindowState.Minimized)");
         // RC90's tray teardown made the toolbar WebView nullable; the safe
