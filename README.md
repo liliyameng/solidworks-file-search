@@ -1,4 +1,4 @@
-# SOLIDWORKS 文件检索 v1.3.18（RC94）
+# SOLIDWORKS 文件检索 v1.3.19（RC96）
 
 Windows x64 桌面检索工具，仅处理 `.SLDPRT` 和 `.SLDASM`。Broker 持有 SQLite schema、文件发现、Everything 集成和 Metadata Worker；主程序的交互搜索与任务窗格、属性查看器一样是 Broker 的客户端，但搜索结果页通过 `SwSearch.Integration` 的只读回退直接读本地 SQLite 缓存（每次查询独立开只读连接、不池化，保证侧车可跨进程重建），管道仅承载进度/状态/刷新等控制消息。
 
@@ -30,7 +30,7 @@ powershell -ExecutionPolicy Bypass -File .\installer\Build-Release.ps1
 
 正式候选必须使用 `installer\Build-Release.ps1` 一次性生成；该入口在 MSI 生成后以 SHA256、文件集合和 UTC 时间戳复验所有受控源码、测试、安装脚本与项目文件。
 
-当前代码为 RC94 候选状态（v1.3.18：多语言语言下拉选项；rc93 为同版本未安装中间轮）。RC1 起的候选均仅保留追溯；历史固定 MSI 不得覆盖。构建与静态验收不启动 SwSearch GUI、SOLIDWORKS、Everything、Explorer、安装器或 `msiexec`，不修改真实注册表、用户配置或 `%LOCALAPPDATA%\SwSearch`。
+当前代码为 RC96 候选状态（v1.3.19：桌面结果区 5 列原生虚拟列表，每行显示命中属性名与命中属性值；任务窗格命中条；后台空闲降档与多项 P0 修复）。RC1 起的候选均仅保留追溯；历史固定 MSI 不得覆盖。构建与静态验收不启动 SwSearch GUI、SOLIDWORKS、Everything、Explorer、安装器或 `msiexec`，不修改真实注册表、用户配置或 `%LOCALAPPDATA%\SwSearch`。
 
 ## 尚未完成
 

@@ -519,7 +519,10 @@ public partial class MainWindow : Window
             _nativeShellSeededPaths = null;
             Interlocked.Exchange(ref _nativeShellPageResetCount, 0);
             Interlocked.Exchange(ref _nativeShellUnavailableRetryScheduled, 0);
-            _nativeResultsList.EmptyText = rows.Count == 0 && !ViewModel.IsBusy
+            // Results.ReplaceAll runs inside SearchAsync before IsBusy drops,
+            // and transient/unavailable snapshots never reach ReplaceAll, so a
+            // final empty page here is authoritative: show the empty text.
+            _nativeResultsList.EmptyText = rows.Count == 0
                 ? AppUiText.Get(ViewModel.UiLanguageEffective, "native.emptyResults")
                 : null;
             return true;

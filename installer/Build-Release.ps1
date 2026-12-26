@@ -1,13 +1,13 @@
 ﻿[CmdletBinding()]
 param(
-    [string]$Version = '1.3.18',
-    [ValidatePattern('^rc\d+$')][string]$ReleaseCandidate = 'rc95',
-    [string]$ProductCode = 'B4EFF1DC-82A4-4302-B335-DBD08617D963',
+    [string]$Version = '1.3.19',
+    [ValidatePattern('^rc\d+$')][string]$ReleaseCandidate = 'rc96',
+    [string]$ProductCode = '94A3B5A8-DAE1-44B2-8383-F4FA6D223A5C',
     [switch]$UseControlledFrozenRestoreGraphReceipt
 )
 
 $ErrorActionPreference = 'Stop'
-$latestShippedProductVersion = [Version]'1.3.17'
+$latestShippedProductVersion = [Version]'1.3.18'
 $candidateProductVersion = [Version]$Version
 if ($candidateProductVersion -le $latestShippedProductVersion) {
     throw "Release ProductVersion must be greater than the latest shipped version ${latestShippedProductVersion}: $Version"
