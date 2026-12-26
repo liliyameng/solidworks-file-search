@@ -43,12 +43,14 @@ namespace SwSearch.SolidWorksAddin
         // carry per-query cells, so the taskpane shows them in a compact strip.
         private readonly System.Windows.Forms.Timer _selectionTimer = new System.Windows.Forms.Timer();
         private readonly Label _matchLabel;
+        private readonly ToolTip _matchToolTip = new ToolTip();
         private readonly object _matchGate = new object();
         private readonly Dictionary<string, SearchHitDto> _matchByPath =
             new Dictionary<string, SearchHitDto>(StringComparer.OrdinalIgnoreCase);
         private long _matchVersion;
         private long _shownMatchVersion = -1;
         private int _shownFocusedIndex = -2;
+        private int _pageResetRefreshCount;
         private readonly object _populationGate = new object();
         private readonly object _shutdownGate = new object();
         private readonly List<Action> _shutdownCallbacks = new List<Action>();
@@ -191,6 +193,7 @@ namespace SwSearch.SolidWorksAddin
                 ForeColor = System.Drawing.SystemColors.ControlText,
                 Text = T("match.none")
             };
+            _matchToolTip.SetToolTip(_matchLabel, T("match.none"));
 
             _statusLabel = new Label
             {
@@ -433,12 +436,20 @@ namespace SwSearch.SolidWorksAddin
                 lock (_matchGate) found = _matchByPath.TryGetValue(path, out hit);
                 if (found && hit != null) text = FormatMatch(hit);
             }
-            if (!String.Equals(_matchLabel.Text, text, StringComparison.Ordinal)) _matchLabel.Text = text;
+            if (!String.Equals(_matchLabel.Text, text, StringComparison.Ordinal))
+            {
+                _matchLabel.Text = text;
+                _matchToolTip.SetToolTip(_matchLabel, text);
+            }
         }
 
         private string FormatMatch(SearchHitDto hit)
         {
-            string property = String.IsNullOrEmpty(hit.MatchedProperty) ? T("match.fallback") : hit.MatchedProperty;
+            LiveSearchRequest active = _lastAppliedRequest;
+            bool hasQuery = !String.IsNullOrWhiteSpace(active != null ? active.Text : _searchText);
+            string property = !String.IsNullOrEmpty(hit.MatchedProperty)
+                ? hit.MatchedProperty
+                : (hasQuery ? T("match.fallback") : T("match.dash"));
             string value = String.IsNullOrEmpty(hit.MatchedValue) ? T("match.dash") : hit.MatchedValue;
             if (!String.IsNullOrEmpty(hit.OriginConfiguration)) value = value + "  [" + hit.OriginConfiguration + "]";
             return String.Format(T("match.label"), property, value);
@@ -475,6 +486,7 @@ namespace SwSearch.SolidWorksAddin
                 }
                 if (command.Type == "retry")
                 {
+                    Interlocked.Exchange(ref _pageResetRefreshCount, 0);
                     BrokerProtocol.RetryConnection();
                     _status = T("status.reconnectingBg");
                     PublishState(command.RequestId);
@@ -498,7 +510,11 @@ namespace SwSearch.SolidWorksAddin
             _searchMode = 3;
             _scopeMode = TaskpaneSearchScope.AllMachine;
             _scopePath = String.Empty;
-            if (changed) BeginNewResultSet();
+            if (changed)
+            {
+                Interlocked.Exchange(ref _pageResetRefreshCount, 0);
+                BeginNewResultSet();
+            }
             ScheduleSearch(immediate, true);
         }
 
@@ -636,6 +652,7 @@ namespace SwSearch.SolidWorksAddin
                 CancellationToken token = cancellation.Token;
                 using (firstTicket) firstTicket.Wait(token);
                 int offset = firstResponse.Hits == null ? 0 : firstResponse.Hits.Count;
+                long? latestTotal = firstResponse.TotalCount;
                 bool hasMore = firstResponse.HasMore == true ||
                     (firstResponse.TotalCount.HasValue && offset < firstResponse.TotalCount.Value);
                 while (hasMore)
@@ -674,11 +691,13 @@ namespace SwSearch.SolidWorksAddin
                     }
                     if (generation == Interlocked.Read(ref _resultSetGeneration)) AddMatches(hits);
                     offset += hits.Count;
+                    if (page.TotalCount.HasValue) latestTotal = page.TotalCount;
                     hasMore = page.HasMore == true ||
                         (page.TotalCount.HasValue && offset < page.TotalCount.Value);
-                    ReportPopulationProgress(generation, offset, page.TotalCount, hasMore);
+                    ReportPopulationProgress(generation, offset, latestTotal, hasMore);
                 }
-                ReportPopulationProgress(generation, offset, firstResponse.TotalCount, false);
+                Interlocked.Exchange(ref _pageResetRefreshCount, 0);
+                ReportPopulationProgress(generation, offset, latestTotal, false);
             }
             catch (OperationCanceledException)
             {
@@ -725,6 +744,10 @@ namespace SwSearch.SolidWorksAddin
 
         private void RequestResultSetRefresh(long generation)
         {
+            if (Interlocked.Increment(ref _pageResetRefreshCount) > 3)
+            {
+                return;
+            }
             SafeOnUi(delegate
             {
                 if (generation != _resultSetGeneration) return;
@@ -1113,6 +1136,8 @@ namespace SwSearch.SolidWorksAddin
                 catch (Exception exception) { RecordFailure("taskpane-shutdown-timer", exception); }
                 try { _selectionTimer.Dispose(); }
                 catch (Exception exception) { RecordFailure("taskpane-shutdown-timer", exception); }
+                try { _matchToolTip.Dispose(); }
+                catch (Exception exception) { RecordFailure("taskpane-shutdown-tooltip", exception); }
 
                 lock (_shutdownGate)
                 {

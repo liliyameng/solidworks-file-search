@@ -75,8 +75,10 @@ public sealed class Rc73NativeColumnContractTests
         // icons, context menu and drag data.
         StringAssert.Contains(list, "HeaderStyle = Forms.ColumnHeaderStyle.None");
         StringAssert.Contains(list, "VirtualMode = true");
-        StringAssert.Contains(list, "typeof(ShellItemInterop.IContextMenu).GUID");
+        StringAssert.Contains(list, "typeof(IContextMenu).GUID");
         StringAssert.Contains(list, "typeof(ComDataObject).GUID");
+        StringAssert.Contains(list, "SHCreateShellItemArrayFromIDLists");
+        StringAssert.Contains(list, "SetWindowTheme(hwnd, \"Explorer\", null)");
         StringAssert.Contains(list, "ShgfiUseFileAttributes");
 
         // The SOLIDWORKS task pane keeps the hardened ExplorerBrowser host.

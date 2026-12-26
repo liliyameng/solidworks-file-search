@@ -377,6 +377,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         private set => SetProperty(ref _totalResultCount, value);
     }
     internal long? CurrentPageRevision => _pageRevision;
+    internal string? CurrentPageFingerprint => _pageFingerprint;
     internal long CurrentResultSetId => _resultSetId;
     internal string? CurrentSortColumn => _sortColumn;
     internal bool CurrentSortDescending => _sortDescending;
@@ -1208,7 +1209,12 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     /// the native Shell can page every result while the foreground search keeps
     /// responding to typing immediately.
     /// </summary>
-    internal NativeShellSearchSession CreateNativeShellSearchSession(long generation)
+    internal NativeShellSearchSession CreateNativeShellSearchSession(
+        long generation,
+        int initialOffset = 0,
+        long? expectedRevision = null,
+        string? pageFingerprint = null,
+        IEnumerable<string>? alreadySeenPaths = null)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
@@ -1223,7 +1229,15 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             SortDescending: _sortDescending,
             IsInteractive: false);
 
-        return new NativeShellSearchSession(_searchClient, snapshot, generation, _lifetime.Token);
+        return new NativeShellSearchSession(
+            _searchClient,
+            snapshot,
+            generation,
+            _lifetime.Token,
+            initialOffset,
+            expectedRevision,
+            pageFingerprint,
+            alreadySeenPaths);
     }
 
     private async Task ScheduleSearchAsync(
@@ -1370,32 +1384,30 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             var resultsChanged = !preserveExistingResults ||
                                   _resultBaseOffset != offset ||
                                   !Results.Select(static item => item.Hit).SequenceEqual(responseHits);
+            _pageRevision = result.IndexRevision ?? result.State?.Revision;
+            _pageFingerprint = result.PageFingerprint ?? SearchPagingFingerprint.Create(new SearchQuery(
+                text, SelectedMode.Value, Kinds: kinds, Scope: _scope,
+                SortColumn: _sortColumn, SortDescending: _sortDescending));
+            var hasMore = result.Hits.Count > 0 && (result.HasMore ?? (result.Hits.Count == pageSize));
+            HasMoreResults = hasMore;
             if (resultsChanged)
             {
                 if (preserveExistingResults || windowRequest && result.PageReset)
                 {
                     Interlocked.Increment(ref _resultSetId);
                 }
-                Results.ReplaceAll(replacement);
                 _resultBaseOffset = offset;
                 _nextOffset = offset + result.Hits.Count;
+                Results.ReplaceAll(replacement);
                 RaisePropertyChanged(nameof(ResultBaseOffset));
                 RaisePropertyChanged(nameof(LoadedResultCount));
                 SelectedResult = selectedPath is null
                     ? null
                     : Results.FirstOrDefault(item =>
                         item.FullPath.Equals(selectedPath, StringComparison.OrdinalIgnoreCase));
-            }
-            _pageRevision = result.IndexRevision ?? result.State?.Revision;
-            _pageFingerprint = result.PageFingerprint ?? SearchPagingFingerprint.Create(new SearchQuery(
-                text, SelectedMode.Value, Kinds: kinds, Scope: _scope,
-                SortColumn: _sortColumn, SortDescending: _sortDescending));
-            if (resultsChanged)
-            {
                 SearchPerformanceDiagnostics.RecordPhase(
                     version, "results-applied", performanceClock.Elapsed.TotalMilliseconds, Results.Count);
             }
-            HasMoreResults = result.Hits.Count > 0 && (result.HasMore ?? (result.Hits.Count == pageSize));
             if (!windowRequest && !HasMoreResults && (!preserveExistingResults || offset == 0))
             {
                 TotalResultCount = responseHits.Length;

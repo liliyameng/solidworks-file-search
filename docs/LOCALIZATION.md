@@ -17,11 +17,11 @@
 1. **存储**：`%LOCALAPPDATA%\SwSearch\settings.json` 新键 `"language"`（`SWSEARCH_DATA_ROOT` 隔离规则同其他键）。
 2. **写入路径**（设置窗口保存）：
    `app.js savePreferences()` → `preferences.save` 消息（新增 `language` 字段，经 `WebMessageValidators.PreferencesSave` 白名单校验，仅接受 7 个合法值）→ `DesktopWebBridge.TryCreatePreferencesSaveRequest` → `UserPreferencesRepository.SaveAsync`（原子写，未知字段保留）。
-3. **生效（App 进程，立即）**：保存成功后 `MainViewModel.UpdateLanguageInMemory` 更新 `UiLanguageEffective` → `DesktopWebBridge.PublishState()` 向工具栏 WebView 推送带 `language` 字段的 state → `app.js` 检测 language 变化即重渲染当前 shell（`applyDocumentLanguage` 同步 `<html lang>` 与标题），无需 reload。托盘菜单在每次展开时按当前语言重建；原生状态栏重试按钮、设置窗口标题同步更新。
+3. **生效（App 进程，立即）**：保存成功后 `MainViewModel.UpdateLanguageInMemory` 更新 `UiLanguageEffective` → `DesktopWebBridge.PublishState()` 向工具栏 WebView 推送带 `language` 字段的 state（并向打开中的偏好设置窗口推送带顶层 `language` 的轻量 state）→ `app.js` 检测 language 变化即重渲染当前 shell（`applyDocumentLanguage` 同步 `<html lang>` 与标题），无需 reload。托盘菜单在每次展开时按当前语言重建；主窗口标题、设置窗口标题、原生 5 列结果列表与列头、原生状态栏重试按钮同步更新。
 4. **首帧语言**：`WebViewHostOptions.Language` → `WebViewOrigin.EntryPoint(view, language)` 生成 `https://swsearch.local/{view}.html?lang=xx`，页面在首条 state 到达前即以正确语言渲染。
 5. **属性查看器**：每次启动经 `PropertyViewerText.ResolveConfiguredLanguage()` 读 settings.json；窗口标题/标签/表格列头/状态文本全部走 `PropertyViewerText` 表。WPF 列头不在视觉树内，由 `NativePropertyWindow` 构造函数显式赋值。
 6. **SOLIDWORKS 任务窗格**：`TaskpaneControl` 构造时读一次语言（`TaskpaneUserText.ReadConfiguredLanguage`），状态文本走 `TaskpaneUserText`（C#5 词典），WebView 导航带 `?lang=`，state 推送带 `language`。**限制**：任务窗格控件存活期内不跨进程推送语言变更——下次打开任务窗格或重启 SOLIDWORKS 后生效。
-7. **JsonAppSettingsStore 陷阱（已修）**：`JsonAppSettingsStore.PrepareSaveAsync` 会整体重序列化 settings.json，丢弃未知字段。列宽防抖保存若不处理会**清掉 language 键**。修复：`AppSettings.Language` 参与往返；`PrepareSaveAsync` 在自身 Language 为空时调用 `PreservePersistedLanguage` 把已持久化值拼回。回归测试：`Rc93LanguageTests.JsonAppSettingsStore_ColumnSave_PreservesPersistedLanguage`。
+7. **JsonAppSettingsStore 陷阱（已修）**：`JsonAppSettingsStore.PrepareSaveAsync` 会整体重序列化 settings.json，丢弃未知字段。列宽防抖保存若不处理会清掉偏好面板拥有的键。修复：`AppSettings.Language` 参与往返；`PrepareSaveAsync` 调用 `PreservePreferencesOwnedFields` 统一回拼 4 个集成开关（`taskpaneEnabled`/`folderMenuEnabled`/`filePropertiesMenuEnabled`/`startupEnabled`）、更高的 `schemaVersion` 以及 `language`。回归测试：`Rc93LanguageTests.JsonAppSettingsStore_ColumnSave_PreservesPersistedLanguage` 与 `JsonAppSettingsStore_ColumnSave_PreservesIntegrationIntentFlags`。
 
 ## 字符串表位置
 
@@ -34,9 +34,10 @@
 
 **zh-CN 值与历史字面量逐字节一致**（中文系统默认观感与旧版完全相同）。
 
-## 原生结果列表列头（RC95 补充）
+## 原生结果列表与任务窗格命中条（RC95 / RC96 更新）
 
-桌面主窗口的结果列表不是 WebView：搜索框是 WebView 工具栏，结果区是原生 ExplorerBrowser + **WinForms 自绘列头**（`NativeShellResultsColumnHeader`）。列头绘制时按 `"nativeColumn." + column.Id` 查 `AppUiText`（键：`fileName`/`kind`（文件类型）`/directory`），契约 `ShellResultColumnContract` 的 zh-CN Label 仅作数据标识与回退。语言运行时切换经 `MainViewModel.UiLanguageChanged` 事件驱动列头与命中信息条（`native.matchPropertyPrefix` 等）重绘。注意 `nativeColumn.kind`（文件类型）与 HTML 网格的 `column.kind`（类型）是两个不同口径的键，勿混用。
+- **桌面主窗口**：搜索框是 WebView 工具栏，结果区在 RC96 升级为 5 列原生虚拟列表 `NativeResultsListView` + **WinForms 自绘列头** `NativeShellResultsColumnHeader`。列头与列表按 `"nativeColumn." + column.Id` 查 `AppUiText`（5 键：`fileName` / `kind`（文件类型）/ `matchedProperty`（命中属性名）/ `matchedValue`（命中属性值）/ `directory`（所在文件夹）），契约 `NativeResultColumnContract` 的 zh-CN Label 作数据标识与回退；右键顶部命令与空列表文案分别走 `native.menu.*` 与 `native.emptyResults`。语言运行时切换经 `MainViewModel.UiLanguageChanged` 事件驱动列头、虚拟列表行、状态栏与主/设置窗口标题即时重绘。注意 `nativeColumn.kind`（文件类型）与 HTML 网格的 `column.kind`（类型）是两个不同口径的键，勿混用。
+- **SOLIDWORKS 任务窗格**：保持 `ExplorerBrowser`，结果区下方新增焦点行命中属性条，文案走 `TaskpaneUserText` 六语言 `match.label` / `match.fallback` / `match.dash` / `match.none`。
 
 ## 不翻译的范围（刻意）
 

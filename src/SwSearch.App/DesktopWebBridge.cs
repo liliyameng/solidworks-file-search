@@ -49,6 +49,7 @@ internal sealed class DesktopWebBridge : IDisposable
     private long _preferencesGeneration;
     private bool _preferencesOpen;
     private bool _pageReady;
+    private bool _toolbarOnlyView;
     private bool _disposed;
     private PendingSearchPerformance? _pendingSearchPerformance;
     private CompletedSearchPerformance? _completedSearchPerformance;
@@ -108,6 +109,13 @@ internal sealed class DesktopWebBridge : IDisposable
             switch (command)
             {
                 case "ready":
+                    if (TryReadString(payload, "view", 16, out var readyView) &&
+                        string.Equals(readyView, "preferences", StringComparison.Ordinal))
+                    {
+                        break;
+                    }
+                    _toolbarOnlyView = TryReadString(payload, "view", 16, out var viewName) &&
+                                       string.Equals(viewName, "maintoolbar", StringComparison.Ordinal);
                     _pageReady = true;
                     _publishedResultKey = null;
                     PublishState();
@@ -234,7 +242,8 @@ internal sealed class DesktopWebBridge : IDisposable
             _viewModel.ResultBaseOffset,
             _viewModel.Results.Count);
         var resultCount = _viewModel.Results.Count;
-        var sameResultSet = string.Equals(resultKey, _publishedResultKey, StringComparison.Ordinal);
+        var sameResultSet = _toolbarOnlyView ||
+                            string.Equals(resultKey, _publishedResultKey, StringComparison.Ordinal);
         // The desktop bridge publishes one bounded viewport window. Property,
         // timer and Broker state changes carry no result DTOs at all.
         var resultBatch = sameResultSet

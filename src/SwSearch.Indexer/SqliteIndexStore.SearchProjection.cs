@@ -1340,7 +1340,10 @@ public sealed partial class SqliteIndexStore
         {
             return false;
         }
-        SqliteConnection.ClearAllPools();
+        using (var sidecarPoolHandle = new SqliteConnection(_searchConnectionString))
+        {
+            SqliteConnection.ClearPool(sidecarPoolHandle);
+        }
         var removed = true;
         foreach (var suffix in new[] { string.Empty, "-wal", "-shm" })
         {

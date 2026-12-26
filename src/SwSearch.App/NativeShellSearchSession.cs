@@ -15,6 +15,7 @@ internal sealed class NativeShellSearchSession : IDisposable
     private readonly ISearchClient _searchClient;
     private readonly SearchQuery _template;
     private readonly CancellationTokenSource _lifetime;
+    private readonly HashSet<string> _seenPaths = new(StringComparer.OrdinalIgnoreCase);
     private int _nextOffset;
     private long? _expectedRevision;
     private string? _pageFingerprint;
@@ -25,11 +26,28 @@ internal sealed class NativeShellSearchSession : IDisposable
         ISearchClient searchClient,
         SearchQuery template,
         long generation,
-        CancellationToken applicationLifetime)
+        CancellationToken applicationLifetime,
+        int initialOffset = 0,
+        long? expectedRevision = null,
+        string? pageFingerprint = null,
+        IEnumerable<string>? alreadySeenPaths = null)
     {
         _searchClient = searchClient ?? throw new ArgumentNullException(nameof(searchClient));
         _template = template ?? throw new ArgumentNullException(nameof(template));
         Generation = generation;
+        _nextOffset = Math.Max(0, initialOffset);
+        _expectedRevision = expectedRevision;
+        _pageFingerprint = pageFingerprint;
+        if (alreadySeenPaths is not null)
+        {
+            foreach (var seen in alreadySeenPaths)
+            {
+                if (!string.IsNullOrWhiteSpace(seen))
+                {
+                    _seenPaths.Add(seen);
+                }
+            }
+        }
         _lifetime = CancellationTokenSource.CreateLinkedTokenSource(applicationLifetime);
     }
 
@@ -85,7 +103,6 @@ internal sealed class NativeShellSearchSession : IDisposable
         // stays, but no longer materializes a second intermediate collection.
         var matchEntries = new List<NativeShellMatchEntry>(result.Hits.Count);
         var paths = new List<string>(result.Hits.Count);
-        var seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var hit in result.Hits)
         {
             if (hit.Kind is not (SolidWorksDocumentKind.Part or SolidWorksDocumentKind.Assembly))
@@ -93,7 +110,7 @@ internal sealed class NativeShellSearchSession : IDisposable
                 continue;
             }
             var fullPath = hit.FullPath;
-            if (string.IsNullOrWhiteSpace(fullPath) || !seenPaths.Add(fullPath))
+            if (string.IsNullOrWhiteSpace(fullPath) || !_seenPaths.Add(fullPath))
             {
                 continue;
             }

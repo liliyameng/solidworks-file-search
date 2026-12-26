@@ -32,7 +32,7 @@ RC88 候选在 RC87 基础上收口三项生产变更：运行时锁路径、Dis
 RC89（v1.3.14）在 RC88 载荷之上合并两类源码变更：①性能与资源专项（原生 Shell 快照 200ms 防抖、AddIDList 快路径填充、真异步填充等待、选中轮询索引探测、Broker 监控隐藏暂停+空闲退避、偏好窗口轻量 state、只读连接 Cache=Private、合并事务分相计时埋点、原生填充性能埋点、任务窗格拒绝计数免分配、删除死代码与空项目）；②资源专项（托盘隐藏时 WebView2 TrySuspend 挂起+恢复、隐藏后本进程工作集修剪）。构建 0 警告；App 聚焦回归 40/43（3 个既有失败：UNC 陈旧断言、断线清结果旧规格、NativeStatusPanel DPI）；Indexer 控制组 22/22；任务窗格行为门禁 40/40；正式 MSI 已通过静态发布门禁。**未做 MiMo/Terra 双审，未实机安装**。
 RC91（v1.3.16）在 RC90 之上补齐第二轮资源深挖（见 `docs/resource-optimization-extreme-2026-10-16.md` 第四节d）：①发现扫描**批内**自适应 IO 限速（`DiscoveryIoPacing`——MFT 与目录枚举的 1024 条检查点接入负载采样：空闲 0ms 全速；≥50%/≥75%/≥85% 或内存紧 时约 60/20/5MB/s），彻底闭合实测 241.7MB/s 扫描风暴的批内路径；②只读查询连接 mmap（core 回退 + 侧车租约，私有工作集下降）；③Broker 进程 BelowNormal 调度优先级（忙时让位前台，尽力而为）；④MetadataWorker 有意不降级（交互式属性鲜读 5s 预算）。验证：构建 0w0e；DiscoveryIoPacingTests 4/4、SystemLoadMonitorTests 7/7、Indexer 控制组+MFT 36/38（2 工程图陈旧）、PropertyViewer 13/13、App 聚焦 29/31（2 陈旧）；正式 MSI 通过静态门禁（689 受控文件）。**未双审、未实机**。
 
-RC96（v1.3.18 源码轮，**未出 MSI、未实机**）按用户需求「列表区域需要显示命中属性与命中属性名」+ 全项目审计 P0 修复：①**桌面结果区改为 5 列原生虚拟列表** `NativeResultsListView`（Win32 ListView VirtualMode，行数无关 O(1) 绘制）：`文件名 | 文件类型 | 命中属性名 | 命中属性值 | 所在文件夹`，每行直接显示命中属性名/值（文件名命中显示「文件名 / —」，配置名以 `[配置]` 附在值后，悬停 tooltip 给全文与路径）；五列全部由自绘列头 `NativeShellResultsColumnHeader` 触发 Broker 端三态排序（SQL 早已支持 matchedProperty/matchedValue），比例列宽持久化（`NativeShellColumnRatioDefaults` 改 5 值，旧 3 值比例自动回落默认）；Shell 真实性保留：扩展名系统图标（`SHGFI_USEFILEATTRIBUTES` 不触盘）、`IShellFolder::GetUIObjectOf(IContextMenu/2/3)` 真资源管理器右键菜单（顶部附「查看 SOLIDWORKS 属性 / 在资源管理器中定位 / 复制完整路径」）、`GetUIObjectOf(IDataObject)` Shell 拖放（仅 Copy|Link，失败回落 CF_HDROP）；双击/Enter 打开、Alt+Enter 属性、Ctrl+C 复制路径、Ctrl+A 全选。旧的夹在表头与行之间的单行命中条 + 500ms 焦点轮询 + ExplorerBrowser 跨套间关闭握手全部移除；桌面不再编译使用 `NativeShellResultsHost`（保留在 WebUi 未删）。②**任务窗格**保持 ExplorerBrowser（`Verify-Taskpane.ps1` 硬锁），新增结果区下方命中条（400ms 仅比较焦点索引，变化才解析路径；显示焦点行命中属性名/值/配置，六语言 `match.*` 键）与按窗格宽度自适应列宽（`ShellResultColumnContract` 最小宽 180/120/220→90/56/100）。③**后端 P0**：RC90 自适应空闲降档/忙时推迟例行发现/30 分钟工作集修剪原在零调用的 `RunLegacyBackgroundAsync` 中——已迁入生产 `RunDiscoveryLoopAsync`/`DelayMetadataIdleAsync` 并删除死代码，空闲改为 1–60s 档位 + 新工作信号即时唤醒（属性入队、提权、发现提示、恢复暂停）；`TryPublishDurableDeferredDiscoveryChangesAsync` 改用缓存进度，`ApplyDeferredDiscoveryChangesAsync` 先无锁探测空表再拿写门闩；Worker 预检接受 Everything 来源的空 identity 指纹（此前首轮 100% FileChanged 重排）；侧车 FTS 候选在 LIMIT 前按模式过滤（FTS 列过滤 + source_kind），修复高频属性词挤掉文件名命中；`SEARCH_SIDECAR_RESET_REQUIRED` 不再永久 recovery-failed 空转（删文件或原地重置身份后重建）；搜索提权 ON CONFLICT 不再清掉活跃租约；交互鲜读日志去除原始路径（隐私红线）。④**桌面/窗格 P0**：`settings.json` 列宽保存不再丢 4 个集成开关与 schemaVersion≥4（`PreservePreferencesOwnedFields`）；关闭到托盘走完整 `HideToTray` 省电链；`ResumeBrokerMonitoring` 置空已完成 TCS（二次隐藏后暂停失效）；`_countCancellation` 释放后置空；`preferences` 视图 ready 被白名单拒绝；状态栏语言 `_nativeResultsPanel is NativeStatusPanel` 笔误；窗口标题随语言；最小化恢复补排快照；关闭时退订语言/偏好事件与停表；任务窗格 `RotatePopulation` 不再提前 Dispose 后台页仍在用的 CTS。验证：全解 `--no-restore` 0w0e；加载项 csc `/warnaserror+` 通过；`Verify-Taskpane.ps1` PASS（行为 harness 40/40）；以 git stash 还原 HEAD 做对照：App 失败集合 8/8 与 HEAD 完全相同（全为既有陈旧断言），Worker 6/6 相同，Indexer 新增失败均为时序型（单测复跑间歇通过，HEAD 侧另有 3 个时序失败本轮通过）；新增 `Rc96ModeScopedFtsCandidateTests`、`Rc96FingerprintPreflightTests`、Rc73/74/75/93 新契约测试。
+RC96（v1.3.18 源码轮，**未出 MSI、未实机**）按用户需求「列表区域需要显示命中属性与命中属性名」+ 全项目审计 P0 修复：①**桌面结果区改为 5 列原生虚拟列表** `NativeResultsListView`（Win32 ListView VirtualMode + Explorer 主题 + 可视区间项缓存，行数无关 O(1) 绘制）：`文件名 | 文件类型 | 命中属性名 | 命中属性值 | 所在文件夹`，每行直接显示命中属性名/值（有搜索词且仅文件名命中时显示「文件名 / —」，空搜索词浏览全库时显示「— / —」，配置名以 `[配置]` 附在值后，悬停 tooltip 给全文与路径）；首页由 `MainViewModel.Results` 0ms 直填（结果 ≤120 条时彻底省掉第二次查库，>120 条时从当前偏移无缝续拉后续页且不重查第 0 页）；五列全部由自绘列头 `NativeShellResultsColumnHeader` 触发 Broker 端三态排序（SQL 早已支持 matchedProperty/matchedValue），比例列宽持久化（`NativeShellColumnRatioDefaults` 改 5 值 28/10/15/19/28%，旧 3 值比例自动回落默认）；Shell 真实性保留：扩展名系统图标（`SHGFI_USEFILEATTRIBUTES` 不触盘，按实际图标尺寸适配高 DPI）、同目录走 `IShellFolder::GetUIObjectOf` + 跨目录多选走 `SHCreateShellItemArrayFromIDLists`（`IShellItemArray::BindToHandler`）以完整保留跨文件夹多选的真资源管理器右键菜单与 Shell `IDataObject` 拖放（仅 Copy|Link，失败回落完整多路径 CF_HDROP，绝不静默丢弃其他目录选中项）；修复 64 位下键盘触发 `WM_CONTEXTMENU` 打包坐标 `(-1,-1)` 判定；双击/Enter 打开、Alt+Enter 属性、Ctrl+C 复制路径、Ctrl+A 全选。旧的夹在表头与行之间的单行命中条 + 500ms 焦点轮询 + ExplorerBrowser 跨套间关闭握手全部移除；`DesktopWebBridge` 在生产 `maintoolbar` 视图跳过每键 120 条结果的无用 JSON 序列化。②**任务窗格**保持 ExplorerBrowser（`Verify-Taskpane.ps1` 硬锁），新增结果区下方命中条（400ms 仅比较焦点索引，变化才解析路径；区分有无搜索词，显示焦点行命中属性名/值/配置并带完整悬浮 ToolTip，六语言 `match.*` 键）、按窗格宽度自适应列宽（`ShellResultColumnContract` 最小宽 180/120/220→90/56/100）、保留最新 `TotalCount` 并对后台索引翻页重置重试做 3 次上限保护。③**后端 P0**：RC90 自适应空闲降档/忙时推迟例行发现/30 分钟工作集修剪原在零调用的 `RunLegacyBackgroundAsync` 中——已迁入生产 `RunDiscoveryLoopAsync`/`DelayMetadataIdleAsync` 并删除死代码，空闲改为 1–60s 档位 + 新工作信号即时唤醒（属性入队、提权、发现提示、恢复暂停）；`TryPublishDurableDeferredDiscoveryChangesAsync` 改用缓存进度，`ApplyDeferredDiscoveryChangesAsync` 先无锁探测空表再拿写门闩；Worker 预检接受 Everything 来源的空 identity 指纹（此前首轮 100% FileChanged 重排）；侧车 FTS 候选在 LIMIT 前按模式过滤（FTS 列过滤 + source_kind），修复高频属性词挤掉文件名命中；`SEARCH_SIDECAR_RESET_REQUIRED` 不再永久 recovery-failed 空转（删文件或原地重置身份后重建）；搜索提权 ON CONFLICT 不再清掉活跃租约；交互鲜读日志去除原始路径（隐私红线）。④**桌面/窗格 P0**：`settings.json` 列宽保存不再丢 4 个集成开关与 schemaVersion≥4（`PreservePreferencesOwnedFields`）；关闭到托盘走完整 `HideToTray` 省电链；`ResumeBrokerMonitoring` 置空已完成 TCS（二次隐藏后暂停失效）；`_countCancellation` 释放后置空；`preferences` 视图 ready 白名单放行并在保存语言时联动刷新已打开的设置窗口与标题；状态栏语言 `_nativeResultsPanel is NativeStatusPanel` 笔误；主窗口标题随语言；最小化恢复补排快照；关闭时退订语言/偏好事件与停表；任务窗格 `RotatePopulation` 不再提前 Dispose 后台页仍在用的 CTS。
 
 RC95（v1.3.18 列头修复轮）：用户实机反馈"列的表头不跟随语言切换"。根因：桌面主窗口结果列表列头是原生 WinForms 自绘控件 `NativeShellResultsColumnHeader`，直接画共享契约 `ShellResultColumnContract` 的硬编码中文 Label，不走 WebView 语言机制（WebView 网格列与 `CreateFixedColumns` 那条路径是对的）。修复：契约 Label 保持 zh-CN 作为数据标识与回退，绘制时按 `"nativeColumn."+Id` 查 `AppUiText`（六语言新增 fileName/kind=文件类型/directory 三键；注意与 HTML 网格的 `column.kind`="类型" 是两个不同口径键）；`MainViewModel` 新增 `UiLanguageChanged` 事件（UpdateLanguageInMemory/ApplyLoadedSettings 值变化时触发），MainWindow 订阅后 `ApplyLanguage` 重绘列头并连带本地化命中信息条（"命中属性：/命中值："走 `native.match*Prefix` 键，缓存原始输入以支持重算）。测试：Rc93LanguageTests 增至 16 项全过（含六语言 nativeColumn/match 键存在性 + 列头控件源契约）；Rc71 工具栏钉旧字面量断言同步 t() 形式（22/22）；Rc68/70/73/74 原生 Shell 行为组本轮出现 testhost 空转挂起（时序型，未复现于 --no-build 快速轮），列头改动仅触及绘制文案不触及这些行为路径。门禁：`SwSearch-x64-v1.3.18-rc95.msi` 静态验证 PASS（701 受控文件，msiSha256=4EA52D47…，ProductCode `{B4EFF1DC-…}`；rc94 的 `DDA7EA84` 已入退役清单）。实机：用户授权升级成功（SW 关闭后 ExitCode 0），同版本换码导致 rc94 旧产品条目残留，已 `msiexec /x {DDA7EA84}` 干净移除（组件引用计数保护共享文件，EXE 完好 1.3.18.0），现注册表仅 `{B4EFF1DC}`，App/Broker/Workers 重启正常。
 
@@ -90,24 +90,20 @@ RC90（v1.3.15）在 RC89 载荷之上合并资源与节流专项（详见 `docs
 - 顶部搜索框：输入后即时检索；文件夹范围搜索必须显示为可取消的范围条件，不可悄悄把路径塞进普通关键字文本且无法取消。
 - 顶部模式：**全部 / 文件名 / 属性**，目前采用三个并排按钮，不使用易错、定位异常的下拉框。
 - 主界面默认是全盘范围；不能把“文件库”作为主界面固定范围选项。
-- 主界面搜索结果必须是原生 Windows Shell 文件项，而不是 HTML/表格文字伪结果，以便支持正常文件图标、Shell 行为及拖放。
-- 当前严格显示的真实 Shell 列仅为：
+- 主界面搜索结果采用原生 Win32 虚拟列表（`NativeResultsListView`）+ 真实 Windows Shell COM 互操作（系统文件类型图标、`IShellFolder`/`IShellItemArray` 真资源管理器右键菜单与真 Shell `IDataObject` 拖放），在保持原生 Shell 行为及拖放的同时，支持在每一行直接展示查询命中属性名与命中属性值。
+- 桌面端当前严格显示的 5 列为：
 
-| 显示列 | Shell 属性 | Broker 排序字段 |
-|---|---|---|
-| 文件名 | \`PKEY_ItemNameDisplay\` | \`fileName\` |
-| 文件类型 | \`PKEY_ItemTypeText\` | \`kind\` |
-| 所在文件夹 | \`PKEY_ItemFolderPathDisplay\` | \`directory\` |
-
-“命中属性 / 属性值 / 来源”属于查询态信息，原始 \`IShellItem\` 无法真实提供；因此不能再伪装为 Shell 列，否则列名、列宽和内容会错位。
+| 显示列 | 数据来源 | Broker 排序字段 | 默认列宽比例 |
+|---|---|---|---|
+| 文件名 | 文件名 + 系统注册图标 | `fileName` | 28% |
+| 文件类型 | 零件 / 装配体（随语言本地化） | `kind` | 10% |
+| 命中属性名 | 命中的属性名（仅文件名命中显示“文件名”，无搜索词显示“—”） | `matchedProperty` | 15% |
+| 命中属性值 | 命中的属性值（含配置名 `[配置]`，无值显示“—”） | `matchedValue` | 19% |
+| 所在文件夹 | 父目录路径 | `directory` | 28% |
 
 - 点击**列名**排序：升序 → 降序 → 取消排序；第三次回到相关度/默认顺序，并触发 Broker 的完整重新查询，不能只排序当前已加载的一页。
 - 不应保留独立的“排序/取消排序”按钮。
-- 列宽为比例持久化，默认：
-  - 文件名 42%
-  - 文件类型 18%
-  - 所在文件夹 40%
-  用户拖动后保存比例；窗口大小变化时保持比例，而不是固定像素值。
+- 列宽为比例持久化（默认 28% / 10% / 15% / 19% / 28%，旧版 3 列配置自动迁移为 5 列默认比例）；用户拖动后保存比例；窗口大小变化时保持比例，而不是固定像素值。
 - 底栏始终贴窗口底部，进度文字真居中；不要漂到结果区域中间。
 - 底栏只展示三个百分比：**文件、可读取缓存、属性处理**；不要向用户展示“正在整理索引空间”等内部状态。所有用户可见文本应汉化。
 
@@ -177,9 +173,8 @@ RC90（v1.3.15）在 RC89 载荷之上合并资源与节流专项（详见 `docs
 
 ### 4.1 原生结果区
 
-当前主界面不再使用网页表格承载结果。它用 \`ExplorerBrowser\`、\`IResultsFolder\`、\`SHCreateItemFromParsingName\` 把真实 \`.SLDPRT/.SLDASM\` 放入 Shell DefView。
-
-RC73 通过共享列契约配置 \`IColumnManager\`，并对设置失败显示可见失败状态，而不是静默展示错位列。Shell 自己的列头被隐藏，以避免 Shell 本地排序只影响已加载页；自定义原生列头调用 Broker 三态排序。
+- **桌面主界面（RC96 起）**：使用 Win32 虚拟 `ListView`（`NativeResultsListView`，`VirtualMode = true` + Explorer 视觉主题 + 可视区间缓存）配合顶部对齐的自绘列头 `NativeShellResultsColumnHeader`，每行直接渲染 5 列（`文件名 | 文件类型 | 命中属性名 | 命中属性值 | 所在文件夹`），并通过 `SHGFI_USEFILEATTRIBUTES` 获取注册图标、同目录 `IShellFolder::GetUIObjectOf` 与跨目录 `SHCreateShellItemArrayFromIDLists`（`IShellItemArray::BindToHandler`）提供真实资源管理器右键菜单与 Shell `IDataObject` 拖放。虚拟列表自身列头隐藏，点击自定义列头统一触发 Broker 完整三态排序。
+- **SOLIDWORKS 任务窗格**：继续使用 `TaskpaneShellResultsHost`（`ExplorerBrowser` + `IResultsFolder` + `SHCreateItemFromParsingName`）承载真实 `.SLDPRT/.SLDASM` Shell 项（受 `Verify-Taskpane.ps1` 硬门禁保护），按窗格窄宽动态适配 3 列像素宽度，并在结果区下方提供紧凑的焦点行「命中属性名 · 命中属性值」状态条与完整悬浮提示。
 
 ### 4.2 WebView2 与水平滚轮
 

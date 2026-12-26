@@ -88,8 +88,11 @@ internal sealed class NativeResultsListView : Forms.ListView
 
     private readonly List<NativeResultRow> _rows = [];
     private readonly Forms.ImageList _icons;
+    private Forms.ListViewItem[]? _virtualItemCache;
+    private int _virtualItemCacheStart = -1;
     private string _language = UiLanguage.Chinese;
     private string? _emptyText;
+    private bool _hasActiveQuery = true;
     private bool _iconsLoaded;
     private int _partIconIndex = -1;
     private int _assemblyIconIndex = -1;
@@ -152,6 +155,7 @@ internal sealed class NativeResultsListView : Forms.ListView
     internal void ApplyLanguage(string language)
     {
         _language = string.IsNullOrEmpty(language) ? UiLanguage.Chinese : language;
+        InvalidateVirtualItemCache();
         for (var index = 0; index < Columns.Count && index < NativeResultColumnContract.Columns.Count; index++)
         {
             Columns[index].Text = ColumnLabel(_language, NativeResultColumnContract.Columns[index]);
@@ -187,12 +191,14 @@ internal sealed class NativeResultsListView : Forms.ListView
         }
     }
 
-    internal void ReplaceRows(IReadOnlyList<NativeResultRow> rows)
+    internal void ReplaceRows(IReadOnlyList<NativeResultRow> rows, bool hasActiveQuery = true)
     {
         ArgumentNullException.ThrowIfNull(rows);
         BeginUpdate();
         try
         {
+            _hasActiveQuery = hasActiveQuery;
+            InvalidateVirtualItemCache();
             SelectedIndices.Clear();
             _rows.Clear();
             _rows.AddRange(rows);
@@ -216,8 +222,15 @@ internal sealed class NativeResultsListView : Forms.ListView
         {
             return;
         }
+        InvalidateVirtualItemCache();
         _rows.AddRange(rows);
         VirtualListSize = _rows.Count;
+    }
+
+    private void InvalidateVirtualItemCache()
+    {
+        _virtualItemCache = null;
+        _virtualItemCacheStart = -1;
     }
 
     internal IReadOnlyList<NativeResultRow> GetSelectedRows()
@@ -248,10 +261,10 @@ internal sealed class NativeResultsListView : Forms.ListView
         }
     }
 
-    internal static string FormatMatchedProperty(string language, NativeResultRow row) =>
-        string.IsNullOrEmpty(row.MatchedProperty)
-            ? AppUiText.Get(language, "native.matchFallback")
-            : row.MatchedProperty;
+    internal static string FormatMatchedProperty(string language, NativeResultRow row, bool hasActiveQuery = true) =>
+        !string.IsNullOrEmpty(row.MatchedProperty)
+            ? row.MatchedProperty
+            : AppUiText.Get(language, hasActiveQuery ? "native.matchFallback" : "native.matchDash");
 
     internal static string FormatMatchedValue(string language, NativeResultRow row)
     {
@@ -269,7 +282,32 @@ internal sealed class NativeResultsListView : Forms.ListView
     protected override void OnHandleCreated(EventArgs e)
     {
         base.OnHandleCreated(e);
+        ShellItemInterop.ApplyExplorerListViewTheme(Handle);
         EnsureIcons();
+    }
+
+    protected override void OnCacheVirtualItems(Forms.CacheVirtualItemsEventArgs e)
+    {
+        base.OnCacheVirtualItems(e);
+        if (e.StartIndex < 0 || e.EndIndex < e.StartIndex || e.EndIndex >= _rows.Count)
+        {
+            return;
+        }
+        if (_virtualItemCache is not null &&
+            e.StartIndex >= _virtualItemCacheStart &&
+            e.EndIndex < _virtualItemCacheStart + _virtualItemCache.Length)
+        {
+            return;
+        }
+
+        var count = Math.Min(256, e.EndIndex - e.StartIndex + 1);
+        var cache = new Forms.ListViewItem[count];
+        for (var offset = 0; offset < count; offset++)
+        {
+            cache[offset] = CreateVirtualListViewItem(e.StartIndex + offset);
+        }
+        _virtualItemCacheStart = e.StartIndex;
+        _virtualItemCache = cache;
     }
 
     protected override void OnRetrieveVirtualItem(Forms.RetrieveVirtualItemEventArgs e)
@@ -280,8 +318,24 @@ internal sealed class NativeResultsListView : Forms.ListView
             return;
         }
 
-        var row = _rows[e.ItemIndex];
-        var property = FormatMatchedProperty(_language, row);
+        var cache = _virtualItemCache;
+        if (cache is not null)
+        {
+            var offset = e.ItemIndex - _virtualItemCacheStart;
+            if ((uint)offset < (uint)cache.Length)
+            {
+                e.Item = cache[offset];
+                return;
+            }
+        }
+
+        e.Item = CreateVirtualListViewItem(e.ItemIndex);
+    }
+
+    private Forms.ListViewItem CreateVirtualListViewItem(int index)
+    {
+        var row = _rows[index];
+        var property = FormatMatchedProperty(_language, row, _hasActiveQuery);
         var value = FormatMatchedValue(_language, row);
         var item = new Forms.ListViewItem(new[]
         {
@@ -296,12 +350,24 @@ internal sealed class NativeResultsListView : Forms.ListView
         {
             item.ImageIndex = iconIndex;
         }
+        if (!Forms.SystemInformation.HighContrast)
+        {
+            item.UseItemStyleForSubItems = false;
+            var hasPropertyHit = !string.IsNullOrEmpty(row.MatchedProperty);
+            item.SubItems[2].ForeColor = hasPropertyHit
+                ? System.Drawing.Color.FromArgb(15, 98, 168)
+                : (_hasActiveQuery ? ForeColor : System.Drawing.SystemColors.GrayText);
+            if (string.IsNullOrEmpty(row.MatchedValue))
+            {
+                item.SubItems[3].ForeColor = System.Drawing.SystemColors.GrayText;
+            }
+        }
         item.ToolTipText = string.Join(
             Environment.NewLine,
             ColumnLabel(_language, NativeResultColumnContract.Columns[2]) + ": " + property,
             ColumnLabel(_language, NativeResultColumnContract.Columns[3]) + ": " + value,
             row.FullPath);
-        e.Item = item;
+        return item;
     }
 
     protected override void OnMouseDoubleClick(Forms.MouseEventArgs e)
@@ -364,6 +430,10 @@ internal sealed class NativeResultsListView : Forms.ListView
     {
         base.OnItemDrag(e);
         var rows = GetSelectedRows();
+        if (rows.Count == 0 && FocusedRow is { } focused)
+        {
+            rows = [focused];
+        }
         if (rows.Count == 0)
         {
             return;
@@ -372,12 +442,20 @@ internal sealed class NativeResultsListView : Forms.ListView
         // Copy/Link only: a drag out of a search result must never silently
         // move the user's original model into another folder.
         const Forms.DragDropEffects allowed = Forms.DragDropEffects.Copy | Forms.DragDropEffects.Link;
+        var allPaths = rows.Select(static row => row.FullPath)
+            .Where(ShellFileDrop.IsSupportedSolidWorksDocument)
+            .ToArray();
+        if (allPaths.Length == 0)
+        {
+            return;
+        }
+
         try
         {
-            using var selection = ShellItemInterop.ShellSelection.TryCreate(SameFolderRows(rows));
+            using var selection = ShellItemInterop.ShellSelection.TryCreate(allPaths);
             if (selection is not null &&
-                selection.TryGetUiObject(Handle, typeof(ComDataObject).GUID, out var dataObject) &&
-                dataObject is ComDataObject shellData)
+                selection.TryGetDataObject(Handle, out var shellData) &&
+                shellData is not null)
             {
                 try
                 {
@@ -385,7 +463,10 @@ internal sealed class NativeResultsListView : Forms.ListView
                 }
                 finally
                 {
-                    Marshal.ReleaseComObject(shellData);
+                    if (Marshal.IsComObject(shellData))
+                    {
+                        Marshal.ReleaseComObject(shellData);
+                    }
                 }
                 return;
             }
@@ -395,15 +476,8 @@ internal sealed class NativeResultsListView : Forms.ListView
             // Fall back to the plain CF_HDROP payload below.
         }
 
-        var paths = rows.Select(static row => row.FullPath)
-            .Where(ShellFileDrop.IsSupportedSolidWorksDocument)
-            .ToArray();
-        if (paths.Length == 0)
-        {
-            return;
-        }
         var fallback = new Forms.DataObject();
-        fallback.SetData(Forms.DataFormats.FileDrop, autoConvert: false, paths);
+        fallback.SetData(Forms.DataFormats.FileDrop, autoConvert: false, allPaths);
         DoDragDrop(fallback, allowed);
     }
 
@@ -471,8 +545,11 @@ internal sealed class NativeResultsListView : Forms.ListView
     private void ShowContextMenuFromMessage(IntPtr lParam)
     {
         var raw = unchecked((long)lParam);
+        var packed = unchecked((int)raw);
+        var x = (short)(packed & 0xFFFF);
+        var y = (short)((packed >> 16) & 0xFFFF);
         System.Drawing.Point screen;
-        if (raw == -1 || lParam == new IntPtr(-1))
+        if (raw == -1 || (x == -1 && y == -1))
         {
             var focused = FocusedItem;
             var anchor = focused is not null
@@ -482,8 +559,7 @@ internal sealed class NativeResultsListView : Forms.ListView
         }
         else
         {
-            var value = unchecked((int)raw);
-            screen = new System.Drawing.Point((short)(value & 0xFFFF), (short)((value >> 16) & 0xFFFF));
+            screen = new System.Drawing.Point(x, y);
             var client = PointToClient(screen);
             var hit = HitTest(client).Item;
             if (hit is null)
@@ -527,9 +603,11 @@ internal sealed class NativeResultsListView : Forms.ListView
 
             try
             {
-                selection = ShellItemInterop.ShellSelection.TryCreate(SameFolderRows(rows));
+                var allPaths = rows.Select(static row => row.FullPath).ToArray();
+                selection = ShellItemInterop.ShellSelection.TryCreate(allPaths)
+                    ?? ShellItemInterop.ShellSelection.TryCreate(SameFolderRows(rows));
                 if (selection is not null &&
-                    selection.TryGetUiObject(Handle, typeof(ShellItemInterop.IContextMenu).GUID, out var menuObject))
+                    selection.TryGetContextMenu(Handle, out var menuObject))
                 {
                     contextMenu = menuObject as ShellItemInterop.IContextMenu;
                     if (contextMenu is not null)
@@ -679,6 +757,10 @@ internal sealed class NativeResultsListView : Forms.ListView
             try
             {
                 using var icon = System.Drawing.Icon.FromHandle(info.hIcon);
+                if (_icons.Images.Count == 0 && icon.Width >= 16 && icon.Height >= 16 && icon.Width <= 64 && icon.Height <= 64)
+                {
+                    _icons.ImageSize = icon.Size;
+                }
                 _icons.Images.Add((System.Drawing.Icon)icon.Clone());
                 return _icons.Images.Count - 1;
             }
@@ -707,13 +789,20 @@ internal static class ShellItemInterop
     internal const uint TpmReturnCmd = 0x100;
     internal const uint TpmRightButton = 0x2;
     internal const int LvmSetItemState = 0x1000 + 43;
+    internal const int LvmSetExtendedListViewStyle = 0x1000 + 54;
     internal const uint LvisSelected = 0x2;
+    private const uint LvsExFullRowSelect = 0x00000020;
+    private const uint LvsExInfoTip = 0x00000400;
+    private const uint LvsExLabelTip = 0x00004000;
+    private const uint LvsExDoubleBuffer = 0x00010000;
     private const uint CmicMaskUnicode = 0x4000;
     private const uint CmicMaskPtInvoke = 0x20000000;
     private const uint CmicMaskShiftDown = 0x10000000;
     private const uint CmicMaskControlDown = 0x40000000;
 
     private static readonly Guid ShellFolderGuid = new("000214E6-0000-0000-C000-000000000046");
+    private static readonly Guid BhidDataObject = new("B8C0BD9F-ED24-455C-83E6-D5390C4FE8C4");
+    private static readonly Guid BhidSfUiObject = new("3981E225-F559-11D3-8E3A-00C04F6837D5");
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     internal struct ShFileInfo
@@ -815,6 +904,15 @@ internal static class ShellItemInterop
         [PreserveSig] int HandleMenuMsg2(uint message, IntPtr wParam, IntPtr lParam, out IntPtr result);
     }
 
+    [ComImport, Guid("B63EA76D-1F85-456F-A19C-48159EFA858B"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    internal interface IShellItemArray
+    {
+        [PreserveSig] int BindToHandler(IntPtr bindContext, ref Guid bhid, ref Guid riid, out IntPtr result);
+    }
+
+    [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)]
+    private static extern int SetWindowTheme(IntPtr hwnd, string? subAppName, string? subIdList);
+
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
     internal static extern IntPtr SHGetFileInfo(string path, uint attributes, ref ShFileInfo info, uint size, uint flags);
 
@@ -823,6 +921,12 @@ internal static class ShellItemInterop
 
     [DllImport("shell32.dll")]
     private static extern int SHBindToParent(IntPtr pidl, ref Guid riid, out IntPtr folder, out IntPtr lastPidl);
+
+    [DllImport("shell32.dll")]
+    private static extern int SHCreateShellItemArrayFromIDLists(
+        uint count,
+        [MarshalAs(UnmanagedType.LPArray, SizeParamIndex = 0)] IntPtr[] pidls,
+        out IShellItemArray itemArray);
 
     [DllImport("shell32.dll")]
     private static extern IntPtr ILFindLastID(IntPtr pidl);
@@ -851,6 +955,26 @@ internal static class ShellItemInterop
     [DllImport("user32.dll")]
     internal static extern IntPtr SendMessage(IntPtr hwnd, int message, IntPtr wParam, ref LvItem item);
 
+    [DllImport("user32.dll")]
+    private static extern IntPtr SendMessage(IntPtr hwnd, int message, IntPtr wParam, IntPtr lParam);
+
+    internal static void ApplyExplorerListViewTheme(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero)
+        {
+            return;
+        }
+        try
+        {
+            _ = SetWindowTheme(hwnd, "Explorer", null);
+            const uint styles = LvsExDoubleBuffer | LvsExFullRowSelect | LvsExInfoTip | LvsExLabelTip;
+            _ = SendMessage(hwnd, LvmSetExtendedListViewStyle, (IntPtr)styles, (IntPtr)styles);
+        }
+        catch (Exception exception) when (exception is DllNotFoundException or EntryPointNotFoundException or ExternalException)
+        {
+        }
+    }
+
     internal static CmInvokeCommandInfoEx CreateInvokeInfo(IntPtr owner, int verbOffset, System.Drawing.Point screen)
     {
         var mask = CmicMaskUnicode | CmicMaskPtInvoke;
@@ -868,18 +992,29 @@ internal static class ShellItemInterop
         };
     }
 
-    /// <summary>Absolute PIDLs for one folder's items plus their parent IShellFolder.</summary>
+    /// <summary>
+    /// Absolute PIDLs for one or more Shell items: uses fast single-folder
+    /// IShellFolder::GetUIObjectOf when every item shares one parent folder,
+    /// and multi-folder IShellItemArray::BindToHandler when search hits span
+    /// multiple folders.
+    /// </summary>
     internal sealed class ShellSelection : IDisposable
     {
         private readonly List<IntPtr> _absolute;
         private readonly IntPtr[] _children;
         private IShellFolder? _parent;
+        private IShellItemArray? _itemArray;
 
-        private ShellSelection(List<IntPtr> absolute, IntPtr[] children, IShellFolder parent)
+        private ShellSelection(
+            List<IntPtr> absolute,
+            IntPtr[] children,
+            IShellFolder? parent,
+            IShellItemArray? itemArray)
         {
             _absolute = absolute;
             _children = children;
             _parent = parent;
+            _itemArray = itemArray;
         }
 
         internal static ShellSelection? TryCreate(IReadOnlyList<string> paths)
@@ -890,43 +1025,96 @@ internal static class ShellItemInterop
             }
 
             var absolute = new List<IntPtr>(paths.Count);
+            string? firstDirectory = null;
+            var singleFolder = true;
             try
             {
                 foreach (var path in paths)
                 {
                     if (SHParseDisplayName(path, IntPtr.Zero, out var pidl, 0, out _) < 0 || pidl == IntPtr.Zero)
                     {
-                        FreeAll(absolute);
-                        return null;
+                        continue;
+                    }
+                    var directory = Path.GetDirectoryName(path) ?? string.Empty;
+                    if (firstDirectory is null)
+                    {
+                        firstDirectory = directory;
+                    }
+                    else if (!string.Equals(firstDirectory, directory, StringComparison.OrdinalIgnoreCase))
+                    {
+                        singleFolder = false;
                     }
                     absolute.Add(pidl);
                 }
 
-                var riid = ShellFolderGuid;
-                if (SHBindToParent(absolute[0], ref riid, out var folderPointer, out _) < 0 || folderPointer == IntPtr.Zero)
+                if (absolute.Count == 0)
+                {
+                    return null;
+                }
+
+                if (singleFolder)
+                {
+                    var riid = ShellFolderGuid;
+                    if (SHBindToParent(absolute[0], ref riid, out var folderPointer, out _) >= 0 &&
+                        folderPointer != IntPtr.Zero)
+                    {
+                        IShellFolder parent;
+                        try
+                        {
+                            parent = (IShellFolder)Marshal.GetObjectForIUnknown(folderPointer);
+                        }
+                        finally
+                        {
+                            Marshal.Release(folderPointer);
+                        }
+
+                        var children = absolute.Select(ILFindLastID).ToArray();
+                        return new ShellSelection(absolute, children, parent, itemArray: null);
+                    }
+                }
+
+                var pidlArray = absolute.ToArray();
+                if (SHCreateShellItemArrayFromIDLists((uint)pidlArray.Length, pidlArray, out var itemArray) < 0 ||
+                    itemArray is null)
                 {
                     FreeAll(absolute);
                     return null;
                 }
 
-                IShellFolder parent;
-                try
-                {
-                    parent = (IShellFolder)Marshal.GetObjectForIUnknown(folderPointer);
-                }
-                finally
-                {
-                    Marshal.Release(folderPointer);
-                }
-
-                var children = absolute.Select(ILFindLastID).ToArray();
-                return new ShellSelection(absolute, children, parent);
+                return new ShellSelection(absolute, Array.Empty<IntPtr>(), parent: null, itemArray);
             }
             catch
             {
                 FreeAll(absolute);
                 throw;
             }
+        }
+
+        internal bool TryGetDataObject(IntPtr owner, out ComDataObject? dataObject)
+        {
+            dataObject = null;
+            if (TryGetUiObject(owner, typeof(ComDataObject).GUID, out var obj) && obj is ComDataObject direct)
+            {
+                dataObject = direct;
+                return true;
+            }
+            if (TryBindItemArray(BhidDataObject, typeof(ComDataObject).GUID, out var arrayObj) &&
+                arrayObj is ComDataObject arrayData)
+            {
+                dataObject = arrayData;
+                return true;
+            }
+            return false;
+        }
+
+        internal bool TryGetContextMenu(IntPtr owner, out object? menuObject)
+        {
+            if (TryGetUiObject(owner, typeof(IContextMenu).GUID, out menuObject) && menuObject is not null)
+            {
+                return true;
+            }
+            return TryBindItemArray(BhidSfUiObject, typeof(IContextMenu).GUID, out menuObject) &&
+                   menuObject is not null;
         }
 
         internal bool TryGetUiObject(IntPtr owner, Guid interfaceId, out object? result)
@@ -955,8 +1143,40 @@ internal static class ShellItemInterop
             }
         }
 
+        private bool TryBindItemArray(Guid bhid, Guid interfaceId, out object? result)
+        {
+            result = null;
+            if (_itemArray is null)
+            {
+                return false;
+            }
+
+            var handlerId = bhid;
+            var riid = interfaceId;
+            if (_itemArray.BindToHandler(IntPtr.Zero, ref handlerId, ref riid, out var pointer) < 0 ||
+                pointer == IntPtr.Zero)
+            {
+                return false;
+            }
+
+            try
+            {
+                result = Marshal.GetObjectForIUnknown(pointer);
+                return true;
+            }
+            finally
+            {
+                Marshal.Release(pointer);
+            }
+        }
+
         public void Dispose()
         {
+            if (_itemArray is not null && Marshal.IsComObject(_itemArray))
+            {
+                Marshal.ReleaseComObject(_itemArray);
+                _itemArray = null;
+            }
             if (_parent is not null)
             {
                 Marshal.ReleaseComObject(_parent);

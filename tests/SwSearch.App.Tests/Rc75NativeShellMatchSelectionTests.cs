@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using SwSearch.Contracts;
 using SwSearch.WebUi;
@@ -92,13 +93,58 @@ public sealed class Rc75NativeShellMatchSelectionTests
     }
 
     [TestMethod]
-    public void FileNameOnlyHit_ShowsFileNameAsMatchedPropertyAndDashAsValue()
+    public void FileNameOnlyHit_ShowsFileNameWhenQueryActiveAndDashWhenQueryEmpty()
     {
         var row = NativeResultRow.From(new NativeShellMatchEntry(@"C:\Design\bracket.SLDPRT", null, null));
 
-        Assert.AreEqual("文件名", NativeResultsListView.FormatMatchedProperty(UiLanguage.Chinese, row));
+        Assert.AreEqual("文件名", NativeResultsListView.FormatMatchedProperty(UiLanguage.Chinese, row, hasActiveQuery: true));
+        Assert.AreEqual("—", NativeResultsListView.FormatMatchedProperty(UiLanguage.Chinese, row, hasActiveQuery: false));
         Assert.AreEqual("—", NativeResultsListView.FormatMatchedValue(UiLanguage.Chinese, row));
-        Assert.AreEqual("File name", NativeResultsListView.FormatMatchedProperty("en", row));
+        Assert.AreEqual("File name", NativeResultsListView.FormatMatchedProperty("en", row, hasActiveQuery: true));
+        Assert.AreEqual("—", NativeResultsListView.FormatMatchedProperty("en", row, hasActiveQuery: false));
         Assert.AreEqual("零件", NativeResultsListView.FormatKind(UiLanguage.Chinese, row.Kind));
+    }
+
+    [TestMethod]
+    public void DesktopWebBridge_MainToolbarSkipsResultDtoSerialization_AndPreferencesReadyDoesNotClobberToolbar()
+    {
+        using var viewModel = new MainViewModel(new EmptySearchClient(), new NoOpActions());
+        viewModel.Results.ReplaceAll([
+            new SearchResultItem(new SearchHit(
+                @"C:\Design\PartA.SLDPRT",
+                SolidWorksDocumentKind.Part,
+                "PartA.SLDPRT",
+                "材料",
+                "45钢",
+                null,
+                1,
+                false)),
+        ]);
+        using var bridge = new DesktopWebBridge(viewModel, new UnavailableUserPreferencesRepository("test"));
+        var publishedCount = 0;
+        bridge.StateReady += _ => publishedCount++;
+
+        bridge.HandleMessage("ready", JsonSerializer.SerializeToElement(new { view = "maintoolbar" }));
+        Assert.AreEqual(1, publishedCount);
+        Assert.AreEqual(0L, bridge.PublishedResultDtoCount,
+            "The 48px maintoolbar WebView has no result grid and must not serialize result DTOs.");
+
+        bridge.HandleMessage("ready", JsonSerializer.SerializeToElement(new { view = "preferences" }));
+        Assert.AreEqual(1, publishedCount,
+            "Opening preferences must not force a redundant full toolbar state broadcast.");
+    }
+
+    private sealed class EmptySearchClient : ISearchClient
+    {
+        public ValueTask<SearchClientResult> SearchAsync(SearchQuery query, CancellationToken cancellationToken) =>
+            ValueTask.FromResult(new SearchClientResult([], new RuntimeCapability(CapabilityState.Available, "OK", "ok")));
+    }
+
+    private sealed class NoOpActions : IFileActions
+    {
+        public void Open(string fullPath) { }
+        public void Reveal(string fullPath) { }
+        public void CopyPath(string fullPath) { }
+        public void ViewProperties(string fullPath) { }
     }
 }

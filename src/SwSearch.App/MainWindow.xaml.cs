@@ -1,4 +1,4 @@
-﻿using System.ComponentModel;
+using System.ComponentModel;
 using System.Collections.Specialized;
 using System.Text.Json;
 using System.Windows;
@@ -41,6 +41,11 @@ public partial class MainWindow : Window
     // a new all-pages Broker crawl: a snapshot is requested only after the
     // final Reset that marks one complete result page as committed.
     private string? _nativeShellRequestedSnapshotKey;
+    private string? _nativeShellSeededSnapshotKey;
+    private int _nativeShellSeededOffset;
+    private long? _nativeShellSeededRevision;
+    private string? _nativeShellSeededFingerprint;
+    private string[]? _nativeShellSeededPaths;
     private int _nativeShellPageResetCount;
     private int _nativeShellPageResetRetryScheduled;
     private int _nativeShellUnavailableRetryScheduled;
@@ -405,6 +410,7 @@ public partial class MainWindow : Window
         // The virtual list has no Shell host to recreate: a retry simply
         // re-requests one coherent snapshot of the current query.
         _nativeShellRequestedSnapshotKey = null;
+        _nativeShellSeededSnapshotKey = null;
         QueueNativeShellSnapshot(force: true);
     }
 
@@ -444,7 +450,89 @@ public partial class MainWindow : Window
         }
 
         UpdateNativeSortHeader();
+        if (TryApplyImmediateForegroundPage())
+        {
+            return;
+        }
         QueueNativeShellSnapshot();
+    }
+
+    /// <summary>
+    /// Renders page 0 directly from <see cref="MainViewModel.Results"/> with
+    /// zero debounce latency. When all hits fit in page 0, this completely
+    /// eliminates the second SQLite round-trip; when more pages exist, it
+    /// seeds the trailing all-pages session at the next offset so page 0 is
+    /// neither re-queried nor cleared.
+    /// </summary>
+    private bool TryApplyImmediateForegroundPage()
+    {
+        if (_closed || _nativeShellShutdownStarted || !_nativeResultsList.IsReady ||
+            !IsVisible || WindowState == WindowState.Minimized ||
+            ViewModel.ResultBaseOffset != 0)
+        {
+            return false;
+        }
+
+        var snapshotKey = CreateNativeShellSnapshotKey();
+        var sameRequestedQuery = string.Equals(snapshotKey, _nativeShellRequestedSnapshotKey, StringComparison.Ordinal);
+        if (sameRequestedQuery && ViewModel.HasMoreResults)
+        {
+            // A background index revision updated a large multi-page result set
+            // while the user's query stayed unchanged. Re-crawl smoothly from
+            // offset 0 rather than flashing the 5,000+ row list down to 120.
+            _nativeShellRequestedSnapshotKey = null;
+            _nativeShellSeededSnapshotKey = null;
+            return false;
+        }
+
+        var source = ViewModel.Results;
+        var rows = new List<NativeResultRow>(source.Count);
+        var seenPaths = new List<string>(source.Count);
+        var dedupe = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in source)
+        {
+            var hit = item.Hit;
+            if (string.IsNullOrWhiteSpace(hit.FullPath) || !dedupe.Add(hit.FullPath))
+            {
+                continue;
+            }
+            seenPaths.Add(hit.FullPath);
+            rows.Add(new NativeResultRow(
+                hit.FullPath,
+                hit.Kind,
+                hit.MatchedProperty,
+                hit.MatchedValue,
+                hit.OriginConfiguration));
+        }
+
+        var hasActiveQuery = !string.IsNullOrWhiteSpace(ViewModel.SearchText);
+        Interlocked.Increment(ref _nativeShellGeneration);
+        _nativeShellPagingCancellation?.Cancel();
+        SetNativeShellAvailabilityNotice(null);
+        _nativeResultsList.ReplaceRows(rows, hasActiveQuery);
+
+        if (!ViewModel.HasMoreResults)
+        {
+            _nativeShellDebounceTimer.Stop();
+            _nativeShellRequestedSnapshotKey = snapshotKey;
+            _nativeShellSeededSnapshotKey = null;
+            _nativeShellSeededPaths = null;
+            Interlocked.Exchange(ref _nativeShellPageResetCount, 0);
+            Interlocked.Exchange(ref _nativeShellUnavailableRetryScheduled, 0);
+            _nativeResultsList.EmptyText = rows.Count == 0 && !ViewModel.IsBusy
+                ? AppUiText.Get(ViewModel.UiLanguageEffective, "native.emptyResults")
+                : null;
+            return true;
+        }
+
+        _nativeResultsList.EmptyText = null;
+        _nativeShellRequestedSnapshotKey = null;
+        _nativeShellSeededSnapshotKey = snapshotKey;
+        _nativeShellSeededOffset = Math.Max(rows.Count, ViewModel.LoadedResultCount);
+        _nativeShellSeededRevision = ViewModel.CurrentPageRevision;
+        _nativeShellSeededFingerprint = ViewModel.CurrentPageFingerprint;
+        _nativeShellSeededPaths = seenPaths.ToArray();
+        return false;
     }
 
     private void ViewModelOnPropertyChanged(object? sender, PropertyChangedEventArgs e)
@@ -540,6 +628,18 @@ public partial class MainWindow : Window
             Interlocked.Exchange(ref _nativeShellPageResetCount, 0);
             Interlocked.Exchange(ref _nativeShellUnavailableRetryScheduled, 0);
         }
+
+        var useSeededFirstPage = !force &&
+                                 string.Equals(snapshotKey, _nativeShellSeededSnapshotKey, StringComparison.Ordinal) &&
+                                 _nativeShellSeededOffset > 0 &&
+                                 _nativeResultsList.RowCount > 0;
+        var initialOffset = useSeededFirstPage ? _nativeShellSeededOffset : 0;
+        var initialRevision = useSeededFirstPage ? _nativeShellSeededRevision : null;
+        var initialFingerprint = useSeededFirstPage ? _nativeShellSeededFingerprint : null;
+        var alreadySeenPaths = useSeededFirstPage ? _nativeShellSeededPaths : null;
+        _nativeShellSeededSnapshotKey = null;
+        _nativeShellSeededPaths = null;
+
         _nativeShellRequestedSnapshotKey = snapshotKey;
         var generation = Interlocked.Increment(ref _nativeShellGeneration);
         _nativeResultsList.EmptyText = null;
@@ -547,10 +647,16 @@ public partial class MainWindow : Window
         _nativeShellPagingCancellation?.Dispose();
         _nativeShellPagingCancellation = CancellationTokenSource.CreateLinkedTokenSource(_nativeShellLifetime.Token);
 
+        var hasActiveQuery = !string.IsNullOrWhiteSpace(ViewModel.SearchText);
         NativeShellSearchSession session;
         try
         {
-            session = ViewModel.CreateNativeShellSearchSession(generation);
+            session = ViewModel.CreateNativeShellSearchSession(
+                generation,
+                initialOffset,
+                initialRevision,
+                initialFingerprint,
+                alreadySeenPaths);
         }
         catch (Exception exception)
         {
@@ -558,15 +664,22 @@ public partial class MainWindow : Window
             return;
         }
 
-        _ = PopulateNativeShellAsync(session, generation, _nativeShellPagingCancellation.Token);
+        _ = PopulateNativeShellAsync(
+            session,
+            generation,
+            replaceFirstPage: !useSeededFirstPage,
+            hasActiveQuery,
+            _nativeShellPagingCancellation.Token);
     }
 
     private async Task PopulateNativeShellAsync(
         NativeShellSearchSession session,
         long generation,
+        bool replaceFirstPage,
+        bool hasActiveQuery,
         CancellationToken cancellationToken)
     {
-        var replace = true;
+        var replace = replaceFirstPage;
         var populationWatch = System.Diagnostics.Stopwatch.StartNew();
         var firstPageApplied = false;
         try
@@ -621,7 +734,7 @@ public partial class MainWindow : Window
 
                     if (replacePage)
                     {
-                        _nativeResultsList.ReplaceRows(rows);
+                        _nativeResultsList.ReplaceRows(rows, hasActiveQuery);
                     }
                     else
                     {
@@ -754,6 +867,10 @@ public partial class MainWindow : Window
         _nativeResultsList.ApplyLanguage(language);
         _nativeStatusPanel.ApplyLanguage(language);
         Title = AppUiText.Get(language, "product.title");
+        if (_preferencesWindow is not null)
+        {
+            _preferencesWindow.Title = AppUiText.Get(language, "window.settingsTitle");
+        }
         if (!string.IsNullOrEmpty(_nativeResultsList.EmptyText))
         {
             _nativeResultsList.EmptyText = AppUiText.Get(language, "native.emptyResults");
@@ -973,12 +1090,12 @@ public partial class MainWindow : Window
     private void BridgeOnPreferencesStateReady(object preferences)
     {
         // The preferences window is a distinct, short-lived WebView with no
-        // result surface. It receives only the small { preferences } update;
-        // the full bridge state (which can carry the bounded result viewport)
-        // is never serialized for it.
+        // result surface. Include the effective UI language alongside the small
+        // { preferences } payload so saving a new language re-renders the open
+        // preferences dialog immediately without serializing the result table.
         if (!_closed && _preferencesWebView is { IsReady: true } target)
         {
-            target.PostMessage("state", new { preferences });
+            target.PostMessage("state", new { language = ViewModel.UiLanguageEffective, preferences });
         }
     }
 

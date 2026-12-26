@@ -82,6 +82,38 @@ public sealed class Rc70NativeShellPagingTests
         Assert.AreEqual(73L, reset.Generation);
     }
 
+    [TestMethod]
+    public async Task NativeShellSession_SeededContinuation_StartsAtSeededOffsetAndSkipsAlreadySeenPaths()
+    {
+        var client = new SequenceClient(
+            new SearchClientResult(
+                [Hit(119), Hit(120), Hit(121)],
+                ReadyCapability,
+                HasMore: false,
+                IndexRevision: 91,
+                PageFingerprint: "seeded-fp"));
+        using var session = new NativeShellSearchSession(
+            client,
+            new SearchQuery("fixture", SearchMode.All),
+            generation: 74,
+            CancellationToken.None,
+            initialOffset: 120,
+            expectedRevision: 91,
+            pageFingerprint: "seeded-fp",
+            alreadySeenPaths: [Hit(119).FullPath]);
+
+        var page = await session.ReadNextPageAsync(CancellationToken.None);
+
+        Assert.AreEqual(1, client.Queries.Count);
+        Assert.AreEqual(120, client.Queries[0].Offset);
+        Assert.AreEqual(91L, client.Queries[0].ExpectedRevision);
+        Assert.AreEqual("seeded-fp", client.Queries[0].PageFingerprint);
+        CollectionAssert.AreEqual(
+            new[] { Hit(120).FullPath, Hit(121).FullPath },
+            page.Paths.ToArray());
+        Assert.IsFalse(page.HasMore);
+    }
+
     private static readonly RuntimeCapability ReadyCapability =
         new(CapabilityState.Available, "INDEX_READY", "ready");
 
